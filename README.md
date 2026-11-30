@@ -2,17 +2,26 @@
 
 A reference implementation of card issuance on Temporal, using Java 25, Spring Boot 4 and the Temporal Java SDK.
 
-**Status:** Milestone 3. Virtual cards are issued end to end, with callbacks, manual review, cancellation, reissue, and nightly reconciliation with heartbeats and schedules. Physical and agentic cards, the React UI and production hardening are still to come.
+**Status:** Milestone 4. Physical debit and credit cards are issued, recovered, replaced, reissued and renewed end to end, driven from the [UI](../Temporal-UI/README.md), with mocked partners. Virtual card issuance is switched off by default and kept for later. Agentic cards and production hardening are still to come.
 
 | Document | Contents |
 |---|---|
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | **Start here to use the application**, as a customer and as an operator |
+| [docs/APPLICATION_FLOW.md](docs/APPLICATION_FLOW.md) | How a click becomes a workflow, with a diagram of every journey |
+| [docs/CHANGES_MILESTONE_4.md](docs/CHANGES_MILESTONE_4.md) | What changed, and how to upgrade |
+| [docs/DEMO.md](docs/DEMO.md) | A presenter's script: six journeys in the UI |
+| [docs/PHYSICAL_CARD_PLAN.md](docs/PHYSICAL_CARD_PLAN.md) | Every specification step mapped to its workflow, step, owner and screen, and the conflicts that were resolved |
+| [docs/PHYSICAL_CARD_SPEC.md](docs/PHYSICAL_CARD_SPEC.md) | The business rules |
 | [docs/architecture.md](docs/architecture.md) | Features, where data is stored, code flow, every file explained, edge cases, tests, and future work |
 | [docs/frontend-context.md](docs/frontend-context.md) | What a frontend needs: endpoints, request and response shapes, status values, polling, and API gaps |
 | [docs/design-amendments.md](docs/design-amendments.md) | Corrections to the original design, and platform versions |
 
 ## Features
 
-- **Virtual card issuance:** validate, KYC, create card, wait for the processor's confirmation, set limits, activate, notify. Steps undo in reverse order if a later step fails.
+- **Physical cards:** 47 steps from request to first use, with a decision at every check (or only on exceptions), a card bureau, a courier, OTP and green PIN.
+- **After issuance:** recovery cases (lock, block, PIN, ATM capture, close), replacement, reissue and renewal, all reusing production, delivery and activation.
+- **People decide inside the app:** operators and customers, with reason codes for every rejection, and no one approving a request they raised.
+- **Virtual card issuance (off by default):** validate, KYC, create card, wait for the processor's confirmation, set limits, activate, notify. Steps undo in reverse order if a later step fails.
 - **Safe retries:** every external call carries an idempotency key, so a retry never creates a second card. Failures are classed as business (not retried), technical or ambiguous (retried).
 - **Manual review:** requests park for an operator when KYC needs review, the confirmation is late, or a step runs out of retries. Operators approve, reject, retry or cancel.
 - **Cancellation:** allowed until the card is active, refused after.
@@ -35,7 +44,7 @@ The full list, with where each feature lives in the code, is in [architecture se
 | Maven | 3.10.2 | Building |
 | Temporal CLI | 1.10.1 or later | The local Temporal server and the `temporal` commands |
 | Postman | Desktop app | Running the API collection (optional) |
-| Node.js | 18 or later | Only to regenerate the Postman collection (optional) |
+| Node.js | 18 or later | The UI, and regenerating the Postman collection |
 
 The first build needs internet access to download Maven dependencies.
 
@@ -82,7 +91,7 @@ To use `java`, `mvn` and `temporal` directly in a PowerShell window, run `. .\in
 infra\scripts\build.cmd
 ```
 
-This compiles every module and runs the 69 unit tests. It takes 1 to 2 minutes, and ends with `BUILD SUCCESS`.
+This compiles every module and runs the 152 unit tests. It takes 1 to 2 minutes, and ends with `BUILD SUCCESS`.
 
 ## Run
 
@@ -116,6 +125,7 @@ To start services one per terminal instead, run these in order. `stop-all` also 
 
 ```bat
 infra\scripts\start-temporal.cmd
+infra\scripts\register-search-attributes.cmd
 infra\scripts\start-mocks.cmd
 infra\scripts\start-worker.cmd
 infra\scripts\start-api.cmd
@@ -123,15 +133,14 @@ infra\scripts\start-api.cmd
 
 ### Check it works
 
-Issue one card, then read it back after a second or two:
+Start the UI (`npm run dev` in `Temporal-UI`), open http://localhost:5173 and press **Apply**. Or, without the UI:
 
 ```bat
-curl -X POST http://localhost:8080/v1/card-requests -H "Content-Type: application/json" -H "X-Tenant-Id: bank-a" -H "Idempotency-Key: check-1" -d "{\"cardType\":\"VIRTUAL\",\"productCode\":\"VIRTUAL_STANDARD\",\"customerRef\":\"customer-1\",\"accountRef\":\"account-1\",\"spendLimitMinor\":50000}"
-
-curl http://localhost:8080/v1/card-requests/check-1 -H "X-Tenant-Id: bank-a"
+curl http://localhost:8080/v1/card-requests -H "X-Tenant-Id: bank-a"
+curl http://localhost:8091/mock-admin/otp
 ```
 
-The second call should show `"status":"ACTIVE"` and `"finished":true`. Each `Idempotency-Key` creates one request, so use a new key (`check-2`, …) to issue another card.
+The first lists requests (`"items"`), which needs the API and Temporal. The second shows the demo OTP, which needs the mocks.
 
 ### Where the data goes
 
@@ -144,6 +153,7 @@ Temporal keeps every workflow in the SQLite file `.tools\temporal-dev.db`, which
 | `start-all` says some services are already running | Run `restart-all`, or `stop-all` first |
 | `start-all` says a jar hasn't been built | Run `build.cmd` |
 | `build.cmd` fails with "file in use" | A service is still running. Run `stop-all` first. |
+| `503 ENGINE_UNAVAILABLE` on every new request, while Temporal is up | The database is older than the search attributes. Run `infra\scripts\register-search-attributes.cmd`. |
 | A request stays at `REQUESTED` | The worker isn't running or failed to start. Check its window. |
 | Progress returns `503 PROGRESS_UNAVAILABLE` | No worker is answering. Start the worker, and the request carries on. |
 | `'temporal' is not recognized` | Use `.tools\temporal\temporal.exe`, or run `. .\infra\scripts\env.ps1` first |
@@ -161,12 +171,12 @@ Open http://localhost:8233. The namespace is `default`.
 | Its steps, inputs and results | The **History** tab. Expand an event to see its input or result. |
 | The current progress | **Queries** tab, choose `progress` |
 | Search attributes | The workflow's summary at the top |
-| Parked requests | Search `CardStatus = "UNDER_REVIEW"` |
+| Requests waiting for someone | Search `PendingActor = "OPERATOR"` or `PendingActor = "CUSTOMER"` (physical), `CardStatus = "UNDER_REVIEW"` (virtual) |
 | One tenant's requests | Search `TenantId = "bank-a"` |
-| Schedules | **Schedules** page: `recon-bank-a` and `recon-bank-b` |
+| Schedules | **Schedules** page: `recon-bank-a`, `recon-bank-b`, and `renewal-check-bank-a`, `renewal-check-bank-b` (created paused) |
 | Whether the worker is connected | Open a workflow, then its task queue `issuance-dev`. The worker appears as a poller. |
 
-Workflow IDs are `card-{tenant}-{key}` for card requests, `reissue-{tenant}-{key}` for reissues (the replacement card is `card-{tenant}-{key}-new`), and `reconcile-{tenant}-{key}` for reconciliation runs.
+Workflow IDs are `card-{tenant}-{key}` for card requests and every physical journey, `case-{tenant}-{key}` for recovery cases, `renewal-sweep-{tenant}-{key}` for renewal checks, `reissue-{tenant}-{key}` for reissues (the replacement card is `card-{tenant}-{key}-new`), and `reconcile-{tenant}-{key}` for reconciliation runs.
 
 ### Temporal CLI
 
@@ -210,7 +220,7 @@ rem Server settings: registered search attributes, retention
 
 ## Test with Postman
 
-The collection runs every Milestone 1, 2 and 3 scenario against the running services. Every request has pass or fail checks. Requests that wait for a workflow repeat once a second until it is ready.
+The collection runs every Milestone 1, 2 and 3 scenario against the running services. Those are virtual card scenarios, so start the API with `VIRTUAL_CARDS_ENABLED=true` first (`set VIRTUAL_CARDS_ENABLED=true` in the same window before `start-api.cmd`). Physical journeys are in the UI and the scenario runner. Every request has pass or fail checks. Requests that wait for a workflow repeat once a second until it is ready.
 
 1. Start the services with `infra\scripts\start-all.cmd` (or `restart-all.cmd`).
 2. In Postman, choose **Import** and select [postman/card-issuance.postman_collection.json](postman/card-issuance.postman_collection.json).
@@ -286,8 +296,65 @@ It starts its own Temporal, mocks, worker and API on separate ports (17233, 1809
 | tc29 | Reused reconciliation key | Returns the finished run instead of starting another |
 | tc30 | Deleted schedule | Recreated when triggered |
 | tc31 | Callback while the API is down | The mock retries delivery, and the card still completes |
+| tp01 | Physical debit card | Partner events, OTP, PIN, active at the processor, listed, and no card number or OTP in history |
+| tp02 | Unsupported type, no consent | `UNSUPPORTED_CARD_TYPE`, `CONSENT_REQUIRED` |
+| tp03 | Credit, ask at every decision | Lower offer accepted, wrong role refused, cancel refused once at the bureau |
+| tp04, tp05 | Rejection, separation of duties | A reason is required, and the raiser can't approve |
+| tp06 | Failed delivery | One redispatch, then returned, held, destroyed and undone |
+| tp07 | Lost card | Blocked at once, then reissued |
+| tp08 | Renewal check | One renewal per card, old card closed on activation |
+| tp09 | Worker dies in step 27 | The heartbeat lets the retry resume |
+| tp10 | ATM capture | The bank opens a case |
+| tp11 | Reconciliation | Later lifecycle changes are not mismatches |
+| tp12 | Renewal schedule | Exists and is paused |
+| tp13 | Close a card | Closed, and the same account can have a new one |
+| tp14 | Not received, in transit | The running journey is superseded, then reissued |
+
+## Issue a physical card without the UI
+
+The UI does this for you. With curl:
+
+```bash
+curl --location 'http://localhost:8080/v1/card-requests' \
+--header 'Content-Type: application/json' \
+--header 'X-Tenant-Id: bank-a' \
+--header 'Idempotency-Key: card-demo-1' \
+--data '{
+  "cardType": "PHYSICAL", "fundingType": "DEBIT", "productCode": "PHYSICAL_DEBIT_STANDARD",
+  "customerRef": "customer-1", "accountRef": "account-1", "channel": "APP",
+  "nameRef": "name-1", "addressRef": "address-1", "deliveryMethod": "COURIER",
+  "disclosureVersion": "TERMS_V1", "consentGiven": true, "consentVersion": "CONSENT_V1",
+  "decisionMode": "AUTOMATIC", "demoPaceSeconds": 0
+}'
+```
+
+Then send what the bureau and courier do next, and read the progress:
+
+```bash
+curl 'http://localhost:8091/mock-admin/events/bank-a/card-demo-1/next'
+curl --request POST 'http://localhost:8091/mock-admin/events/bank-a/card-demo-1' --header 'Content-Type: application/json' --data '{"type":"BUREAU_ACCEPTED"}'
+curl 'http://localhost:8080/v1/card-requests/card-demo-1' --header 'X-Tenant-Id: bank-a'
+```
+
+Every endpoint is in [docs/frontend-context.md](docs/frontend-context.md).
+
+### Settings
+
+| Setting | Environment variable | Default |
+|---|---|---|
+| Virtual cards accepted | `VIRTUAL_CARDS_ENABLED` | `false` |
+| Time to answer an offer or question | `CUSTOMER_RESPONSE_SECONDS` | 600 |
+| Wait for the bureau or courier | `PARTNER_WAIT_SECONDS` | 1800 |
+| Activation window, and reminders | `ACTIVATION_WINDOW_SECONDS`, `REMINDER_SECONDS` | 600, 120 |
+| Credit consent window | `OTP_CONSENT_WINDOW_SECONDS` | 180 |
+| Controls and first-use waits | `CONTROLS_WINDOW_SECONDS`, `FIRST_USE_WAIT_SECONDS` | 300, 120 |
+| Returned card is held for | `HOLDING_PERIOD_SECONDS` | 30 |
+
+Every wait is explained in the [user guide](docs/USER_GUIDE.md#8-settings). Delivery attempts, remakes, OTP attempts, fees, renewal lead time and PIN carry-over are in `api-app/src/main/resources/application.yml`.
 
 ## Issue a virtual card
+
+Needs `VIRTUAL_CARDS_ENABLED=true`. Otherwise the API answers `400 UNSUPPORTED_CARD_TYPE`. The operator actions and failure rules below are for this virtual path.
 
 ```bash
 curl --location 'http://localhost:8080/v1/card-requests' \
@@ -385,4 +452,4 @@ The dev server and mock admin have no authentication, and the webhook secret is 
 
 ## What's next
 
-Physical cards (Milestone 4), agentic cards (5), tenant configuration (6), the complete API and React UI (7), and multi-tenant isolation (8), then production hardening. See [architecture section 13](docs/architecture.md#13-future-implementation).
+Agentic cards and the return of virtual cards (Milestone 5), tenant configuration (6), the rest of the API (7), and multi-tenant isolation (8), then production hardening. See [architecture section 13](docs/architecture.md#13-future-implementation).

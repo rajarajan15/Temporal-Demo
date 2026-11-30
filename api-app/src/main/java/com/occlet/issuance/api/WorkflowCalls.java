@@ -17,8 +17,17 @@ import io.temporal.client.WorkflowNotFoundException;
 import io.temporal.client.WorkflowStub;
 import io.temporal.client.WorkflowUpdateException;
 import io.temporal.failure.ApplicationFailure;
+import com.occlet.issuance.engine.CardSearchAttributes;
+import io.temporal.client.WorkflowExecutionMetadata;
+import io.temporal.common.SearchAttributes;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -38,6 +47,7 @@ import org.springframework.stereotype.Component;
 class WorkflowCalls {
     private static final long QUERY_DEADLINE_SECONDS = 3;
     private static final long UPDATE_DEADLINE_SECONDS = 5;
+    private static final int LIST_LIMIT = 200;
 
     private final WorkflowClient client;
     private final ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
@@ -100,6 +110,75 @@ class WorkflowCalls {
             Thread.currentThread().interrupt();
             return unavailable("ENGINE_UNAVAILABLE");
         }
+    }
+
+    /** True when the workflow is waiting for this kind of decision right now. */
+    boolean pendingKindIs(String workflowId, String kind) {
+        WorkflowStub stub = client.newUntypedWorkflowStub(workflowId);
+        Future<CardProgress> query = calls.submit(() -> stub.query(WorkflowTypes.PROGRESS_QUERY, CardProgress.class));
+        try {
+            CardProgress progress = query.get(QUERY_DEADLINE_SECONDS, TimeUnit.SECONDS);
+            return progress.pendingReview() != null && kind.equals(progress.pendingReview().kind().name());
+        } catch (ExecutionException | TimeoutException failed) {
+            query.cancel(true);
+            return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /**
+     * Physical requests and cases for a tenant, newest first, from visibility. Only search attributes
+     * are returned: references and statuses, never card data.
+     */
+    ResponseEntity<?> list(String tenant, String journey, String pendingActor, String customerRef, boolean openOnly) {
+        StringBuilder query = new StringBuilder("TenantId = '").append(tenant).append("' AND Journey IN ('ISSUE', 'REPLACE', ")
+                .append("'REISSUE', 'RENEW', 'RECOVERY')");
+        if (journey != null) {
+            query.append(" AND Journey = '").append(journey).append("'");
+        }
+        if (pendingActor != null) {
+            query.append(" AND PendingActor = '").append(pendingActor).append("'");
+        }
+        if (customerRef != null) {
+            query.append(" AND CustomerRef = '").append(customerRef).append("'");
+        }
+        if (openOnly) {
+            query.append(" AND ExecutionStatus = 'Running'");
+        }
+        Future<List<Map<String, Object>>> listing = calls.submit(() -> {
+            try (Stream<WorkflowExecutionMetadata> executions = client.listExecutions(query.toString())) {
+                return executions.limit(LIST_LIMIT).map(WorkflowCalls::item).collect(Collectors.toCollection(ArrayList::new));
+            }
+        });
+        try {
+            List<Map<String, Object>> items = listing.get(QUERY_DEADLINE_SECONDS, TimeUnit.SECONDS);
+            items.sort(Comparator.comparing((Map<String, Object> item) -> (Long) item.get("startedAtMillis")).reversed());
+            return ResponseEntity.ok(Map.of("items", items, "retentionHours", 24));
+        } catch (ExecutionException | TimeoutException failed) {
+            listing.cancel(true);
+            return unavailable("ENGINE_UNAVAILABLE");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return unavailable("ENGINE_UNAVAILABLE");
+        }
+    }
+
+    private static Map<String, Object> item(WorkflowExecutionMetadata execution) {
+        SearchAttributes attributes = execution.getTypedSearchAttributes();
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("requestId", attributes.get(CardSearchAttributes.REQUEST_ID));
+        item.put("journey", attributes.get(CardSearchAttributes.JOURNEY));
+        item.put("cardStatus", attributes.get(CardSearchAttributes.CARD_STATUS));
+        item.put("pendingActor", attributes.get(CardSearchAttributes.PENDING_ACTOR));
+        item.put("customerRef", attributes.get(CardSearchAttributes.CUSTOMER_REF));
+        item.put("cardId", attributes.get(CardSearchAttributes.CARD_ID));
+        item.put("workflowType", execution.getWorkflowType());
+        item.put("running", execution.getStatus() == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING);
+        item.put("startedAtMillis", execution.getStartTime().toEpochMilli());
+        item.put("closedAtMillis", execution.getCloseTime() == null ? null : execution.getCloseTime().toEpochMilli());
+        return item;
     }
 
     /** With no worker to answer the query, a finished run can still report its result. */

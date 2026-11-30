@@ -3,6 +3,9 @@ issuance:
     base-url: ${MOCK_BASE_URL:http://127.0.0.1:8091}
     # Must stay below the activity start-to-close timeout of 5 seconds.
     request-timeout: 3s
+  physical:
+    # Pause between chip and print data chunks, so killing the worker mid-step shows the heartbeat resume.
+    print-chunk-pause-ms: ${PRINT_CHUNK_PAUSE_MS:400}
 
 spring:
   application:
@@ -20,7 +23,14 @@ spring:
           - com.occlet.issuance.workflows.VirtualCardWorkflowImpl
           - com.occlet.issuance.workflows.ReissueWorkflowImpl
           - com.occlet.issuance.workflows.ReconciliationWorkflowImpl
+          - com.occlet.issuance.workflows.PhysicalCardWorkflowImpl
+          - com.occlet.issuance.workflows.CardRecoveryWorkflowImpl
+          - com.occlet.issuance.workflows.CardReplacementWorkflowImpl
+          - com.occlet.issuance.workflows.PhysicalReissueWorkflowImpl
+          - com.occlet.issuance.workflows.CardRenewalWorkflowImpl
+          - com.occlet.issuance.workflows.RenewalSweepWorkflowImpl
         activity-beans:
           - helloActivities
           - cardActivities
           - reconciliationActivities
+          - physicalCardActivities

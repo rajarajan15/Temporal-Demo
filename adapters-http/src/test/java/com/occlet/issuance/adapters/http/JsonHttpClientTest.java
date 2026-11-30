@@ -38,7 +38,7 @@ class JsonHttpClientTest {
             exchange.close();
         });
         server.start();
-        client = new JsonHttpClient("http://127.0.0.1:" + server.getAddress().getPort(), Duration.ofMillis(200));
+        client = new JsonHttpClient("http://127.0.0.1:" + server.getAddress().getPort(), Duration.ofMillis(500));
     }
 
     @AfterEach
