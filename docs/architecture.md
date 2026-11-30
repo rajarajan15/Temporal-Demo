@@ -1,6 +1,6 @@
 # Architecture and code flow
 
-How the card issuance prototype is built, what it can do, where its data lives, how a request moves through it, and what every file in the repository is for. It covers Milestones 1 to 3. Design decisions and their reasons are in [design-amendments.md](design-amendments.md). How to set up and run the project is in the [README](../README.md).
+How the card issuance prototype is built, what it can do, where its data lives, how a request moves through it, and what every file in the repository is for. It covers Milestones 1 to 4. Sections 6 to 9 describe the virtual card in detail, and [section 14](#14-physical-cards-milestone-4) describes the physical journeys. Design decisions and their reasons are in [design-amendments.md](design-amendments.md). How to set up and run the project is in the [README](../README.md).
 
 Contents:
 
@@ -17,17 +17,18 @@ Contents:
 11. [Edge cases and how they are handled](#11-edge-cases-and-how-they-are-handled)
 12. [Tests](#12-tests)
 13. [Future implementation](#13-future-implementation)
+14. [Physical cards (Milestone 4)](#14-physical-cards-milestone-4)
 
 ## 1. The big picture
 
 ```mermaid
 flowchart LR
-    Client[Postman or bank system] -->|REST| API[api-app<br/>port 8080]
+    Client[UI, Postman or bank system] -->|REST| API[api-app<br/>port 8080]
     API -->|start, signal, update, query, schedule| T[(Temporal server<br/>port 7233, UI 8233)]
     T --- DB[(SQLite file<br/>.tools/temporal-dev.db)]
     W[worker-app] -->|polls task queue issuance-dev| T
     W -->|activities call ports, HTTP adapters| M[mock-services<br/>port 8091]
-    M -->|processor callback webhook| API
+    M -->|processor and partner webhooks| API
 ```
 
 There are four processes:
@@ -37,13 +38,13 @@ There are four processes:
 | Temporal dev server | Stores workflow history in SQLite, runs timers and schedules, hands out tasks, serves the Web UI. It never runs our code. | [infra/scripts/start-temporal.cmd](../infra/scripts/start-temporal.cmd) |
 | `api-app` | The only front door. Validates input, starts workflows by name, forwards callbacks as signals, decisions as updates, and reads progress with queries. | [ApiApplication.java](../api-app/src/main/java/com/occlet/issuance/api/ApiApplication.java) |
 | `worker-app` | Runs workflow and activity code. It pulls work from Temporal, so Temporal never calls it. It has no HTTP port. | [WorkerApplication.java](../worker-app/src/main/java/com/occlet/issuance/worker/WorkerApplication.java) |
-| `mock-services` | Fake KYC, card processor and notification service, with failure injection, an admin API and real callbacks. | [MockServicesApplication.java](../mock-services/src/main/java/com/occlet/issuance/mock/MockServicesApplication.java) |
+| `mock-services` | Fake KYC, card processor, notification, core banking, screening, credit, card bureau, courier and OTP services, with failure injection, an admin API and real callbacks. | [MockServicesApplication.java](../mock-services/src/main/java/com/occlet/issuance/mock/MockServicesApplication.java) |
 
 Three loops run through the system:
 
 1. **Requests:** API to Temporal. The API starts a workflow, and Temporal records it.
 2. **Work:** the worker asks Temporal for tasks, runs workflow code, and runs activities that call the mocks.
-3. **Callbacks:** the mock processor calls the API webhook, and the API turns it into a signal on the waiting workflow.
+3. **Callbacks:** the mock processor and partners call the API webhooks, and the API turns it into a signal on the waiting workflow.
 
 ## 2. Features in the current code
 
@@ -52,7 +53,7 @@ Three loops run through the system:
 | Feature | Where |
 |---|---|
 | Multi-module Maven build on Java 25 and Spring Boot 4.2.0, with the Temporal Java SDK 1.41.1 | [pom.xml](../pom.xml) |
-| Temporal dev server with a persistent SQLite file and five custom search attributes | [start-temporal.cmd](../infra/scripts/start-temporal.cmd) |
+| Temporal dev server with a persistent SQLite file and eight custom search attributes | [start-temporal.cmd](../infra/scripts/start-temporal.cmd) |
 | Sample `HelloWorkflow` with one activity, started by type name from `POST /v1/hello` | [HelloWorkflowImpl.java](../workflows/src/main/java/com/occlet/issuance/workflows/HelloWorkflowImpl.java), [HelloController.java](../api-app/src/main/java/com/occlet/issuance/api/HelloController.java) |
 | Separate API and worker processes. The API never imports workflow or activity classes. | [ArchitectureTest.java](../architecture-tests/src/test/java/com/occlet/issuance/architecture/ArchitectureTest.java) |
 | Architecture rules that fail the build on banned dependencies and non-deterministic calls | `ArchitectureTest` |
@@ -97,7 +98,23 @@ Three loops run through the system:
 | Postman collection of 108 requests with checks and polling | | [postman](../postman) |
 | Start, stop and restart scripts for all four services | | [infra/scripts](../infra/scripts) |
 
-Not built yet: physical and agentic cards, the React UI, durable idempotency storage, and production hardening. See [section 13](#13-future-implementation).
+### Milestone 4: physical cards
+
+| Feature | Temporal pattern | Where |
+|---|---|---|
+| Issuance, recovery, replacement, reissue and renewal | One workflow per request, with shared stages | [section 14](#14-physical-cards-milestone-4) |
+| Decisions by operators and customers, with roles, reasons and separation of duties | Update with validator | `StepRunner.decide` and `validateDecision`, `JourneySupport.gate` |
+| Bureau, courier and first-use events | Signals, matched to the order they answer | `JourneySupport.awaitEvent` |
+| Activation window, reminders, offers and consent | Timers raced against updates | [ActivationStage](../workflows/src/main/java/com/occlet/issuance/workflows/ActivationStage.java) |
+| A case that stops a journey still running | Signal from one workflow to another | `CardRecoveryWorkflowImpl.supersedeRunningJourney` |
+| A case or renewal check that starts a new card | Child workflows that outlive their parent | `CardRecoveryWorkflowImpl.startChild`, `RenewalSweepWorkflowImpl.startRenewal` |
+| Renewal check in pages, with a paused schedule | Continue as new, schedule | [RenewalSweepWorkflowImpl](../workflows/src/main/java/com/occlet/issuance/workflows/RenewalSweepWorkflowImpl.java), [RenewalSchedules](../api-app/src/main/java/com/occlet/issuance/api/RenewalSchedules.java) |
+| Print data that resumes after a crash | Heartbeats | `PhysicalCardActivitiesImpl.preparePrintData` |
+| Operator queue | List workflows by search attributes | `WorkflowCalls.list` |
+| OTP checked without entering history | Update carrying only the result | `CardRequestController.checkOtp` |
+| UI with customer and operator views | | [Temporal-UI](../../Temporal-UI/README.md) |
+
+Not built yet: agentic cards, durable idempotency storage, and production hardening. See [section 13](#13-future-implementation).
 
 ## 3. Module layout and dependency rules
 
@@ -147,16 +164,16 @@ There is no application database yet. Data lives in two places: Temporal's SQLit
 | The card request | Workflow input, in the first history event | tenant, request ID, product, customer and account refs, spend limit, tenant settings |
 | Each step's result | Activity results in history | KYC decision, `CardRef` (card ID and token reference) |
 | Each step's failures and retries | Activity failure events | `TECHNICAL`, `ACTIVATION_DECLINED` |
-| Processor callbacks | Signal events | `ProcessorEvent(eventId, cardId, CARD_CREATED)` |
+| Processor and partner events | Signal events | `ProcessorEvent(eventId, cardId, CARD_CREATED)`, `PartnerEvent(eventId, BUREAU, CARD_PRODUCED, ...)` |
 | Operator decisions and cancels | Update events | `ReviewDecision(APPROVE, ops-1)` |
 | Confirmation waits | Timer events | 10-second timer started, fired |
 | Final outcome | Workflow result | `WorkflowOutcome(ACTIVE, null, card)` |
-| Searchable fields | Search attributes in the visibility index | `TenantId`, `CardId`, `CardType`, `CardStatus`, `RequestId` |
+| Searchable fields | Search attributes in the visibility index | `TenantId`, `CardId`, `CardType`, `CardStatus`, `RequestId`, and for physical journeys `Journey`, `PendingActor`, `CustomerRef` |
 | Reissue and reconciliation results | Those workflows' histories | blocked and linked cards, reconciliation report |
 | Reconciliation progress | Heartbeat details on the running activity | cursor, counts, discrepancies so far |
-| Nightly schedules | Schedule records | `recon-bank-a`, `recon-bank-b` |
+| Schedules | Schedule records | `recon-bank-a`, `recon-bank-b` (nightly), `renewal-check-bank-a`, `renewal-check-bank-b` (paused) |
 
-**What is never stored in it:** card numbers. The API refuses anything that looks like one, activities pass only IDs and tokens, and `FailureMapper` replaces unexpected error codes. The architecture tests scan recorded histories to prove it.
+**What is never stored in it:** card numbers, PINs and one-time passwords. The API refuses anything that looks like one, activities pass only IDs and tokens, and `FailureMapper` replaces unexpected error codes. The architecture tests scan recorded histories to prove it.
 
 **The current progress** of a request isn't a stored row. `StepRunner` holds it in the workflow's memory, and Temporal rebuilds that memory by replaying the history whenever needed. The `progress` query asks the worker for it.
 
@@ -199,8 +216,14 @@ The mocks play external systems that, in production, would belong to the bank's 
 | | `rules`, `remaining` | Failure rules and how many calls each still affects |
 | | `calls`, `effects` | Counters: calls received, and side effects actually performed |
 | [CallbackSender](../mock-services/src/main/java/com/occlet/issuance/mock/CallbackSender.java) | `rules` | Callback mode per tenant |
+| [PartnerStore](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerStore.java) | `openApplications`, `cardAccounts`, `fees` | Core banking: who has an open application, card accounts, fees |
+| | `tracks`, `production` | Bureau order and shipment of each request, and how many cards were ordered, produced and faulty |
+| | `otps` | One-time password attempts left, per request |
+| [PartnerEvents](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerEvents.java) | `auto` | Whether clean orders run by themselves, per tenant |
 
-KYC and notifications store nothing beyond the gate's cached results.
+KYC, screening, credit and notifications store nothing beyond the gate's cached results.
+
+For a physical card, `ProcessorStore` also holds funding type, customer and account references, the request that made it, expiry, PIN state, controls and what it replaces. It is the owner of the card's current status for now (A17) and refuses invalid moves.
 
 If you restart only the mocks, Temporal still lists the old cards but the processor has forgotten them. Reconciliation then reports them `MISSING_AT_PROCESSOR`. That's expected.
 
@@ -211,7 +234,8 @@ If you restart only the mocks, Temporal still lists the old cards but the proces
 | Service console windows | Logs from each service. Logs carry IDs and codes, never card data. |
 | `target\scenarios` | Service logs and the database from the last scenario run |
 | Postman collection variables | `run` (the run ID prefix for keys) and `tries` (polling counter) |
-| [api-app application.yml](../api-app/src/main/resources/application.yml) | Tenant registry, confirmation timeout, development webhook secret |
+| [api-app application.yml](../api-app/src/main/resources/application.yml) | Tenant registry, confirmation timeout, physical journey policy, virtual card switch, development webhook secret |
+| Browser `localStorage` | View, operator name, pace, and the requests this browser has seen. Never a PIN or one-time password. |
 
 ### 4.4 How to look at the data
 
@@ -221,6 +245,9 @@ If you restart only the mocks, Temporal still lists the old cards but the proces
 | A request's current progress | `GET /v1/card-requests/{id}`, or `temporal workflow query --type progress` |
 | Workflows by tenant, card or status | Web UI search, or `temporal workflow list --query "TenantId = 'bank-a'"` |
 | Schedules | Web UI **Schedules** page, or `temporal schedule list` |
+| A physical card's current state | `GET /v1/cards/{cardId}`, or the card page |
+| Requests waiting for someone | `GET /v1/card-requests?open=true`, or the operator queue |
+| Bureau orders and shipments | `GET http://localhost:8091/mock-admin/production/bank-a`, or the production board |
 | Mock processor cards | `GET http://localhost:8091/mock-admin/cards/bank-a` |
 | Mock call counters | `GET http://localhost:8091/mock-admin/counters/bank-a` |
 | Raw SQLite | Stop the services, copy the `.db` file, and open the copy in a SQLite viewer such as DB Browser for SQLite. Query `executions_visibility`. |
@@ -241,8 +268,11 @@ Interfaces carry the Temporal annotations, and implementations hold the logic.
 | Workflow `ReissueWorkflow` and its query | [ReissueWorkflow.java:14](../workflows/src/main/java/com/occlet/issuance/workflows/ReissueWorkflow.java#L14) | [ReissueWorkflowImpl.java:36](../workflows/src/main/java/com/occlet/issuance/workflows/ReissueWorkflowImpl.java#L36) |
 | Workflow `ReconciliationWorkflow` | [ReconciliationWorkflow.java:12](../workflows/src/main/java/com/occlet/issuance/workflows/ReconciliationWorkflow.java#L12) | [ReconciliationWorkflowImpl.java:26](../workflows/src/main/java/com/occlet/issuance/workflows/ReconciliationWorkflowImpl.java#L26) |
 | Workflow `HelloWorkflow` | [HelloWorkflow.java:11](../workflows/src/main/java/com/occlet/issuance/workflows/HelloWorkflow.java#L11) | [HelloWorkflowImpl.java](../workflows/src/main/java/com/occlet/issuance/workflows/HelloWorkflowImpl.java) |
+| Physical journeys: query `progress`, signals `partnerEvent` and `cardSuperseded`, updates `review` and `cancel` | [PhysicalJourney.java](../workflows/src/main/java/com/occlet/issuance/workflows/PhysicalJourney.java), extended by each journey's interface | [JourneySupport.java](../workflows/src/main/java/com/occlet/issuance/workflows/JourneySupport.java), extended by each implementation |
+| Workflows `PhysicalCardWorkflow`, `CardRecoveryWorkflow`, `CardReplacementWorkflow`, `PhysicalReissueWorkflow`, `CardRenewalWorkflow`, `RenewalSweepWorkflow` | The interface of the same name in [workflows](../workflows/src/main/java/com/occlet/issuance/workflows) | The class of the same name with `Impl` |
 | Activities `CardActivities` (11 methods) | [CardActivities.java](../activities-api/src/main/java/com/occlet/issuance/activities/api/CardActivities.java) | [CardActivitiesImpl.java](../activities/src/main/java/com/occlet/issuance/activities/CardActivitiesImpl.java) |
-| Activity `ReconciliationActivities.reconcile` | [ReconciliationActivities.java:10](../activities-api/src/main/java/com/occlet/issuance/activities/api/ReconciliationActivities.java#L10) | [ReconciliationActivitiesImpl.java:48](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L48) |
+| Activities `PhysicalCardActivities` (21 methods) | [PhysicalCardActivities.java](../activities-api/src/main/java/com/occlet/issuance/activities/api/PhysicalCardActivities.java) | [PhysicalCardActivitiesImpl.java](../activities/src/main/java/com/occlet/issuance/activities/PhysicalCardActivitiesImpl.java) |
+| Activity `ReconciliationActivities.reconcile` | [ReconciliationActivities.java:10](../activities-api/src/main/java/com/occlet/issuance/activities/api/ReconciliationActivities.java#L10) | [ReconciliationActivitiesImpl.java:50](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L50) |
 | Activity `HelloActivities.composeGreeting` | [HelloActivities.java](../activities-api/src/main/java/com/occlet/issuance/activities/api/HelloActivities.java) | [HelloActivitiesImpl.java](../activities/src/main/java/com/occlet/issuance/activities/HelloActivitiesImpl.java) |
 
 All names come from [WorkflowTypes.java](../contracts/src/main/java/com/occlet/issuance/contracts/WorkflowTypes.java). Temporal names an activity after its method, with the first letter capitalized, so `createCard` appears as `CreateCard` in the Web UI. Renaming any of these is a breaking change for runs already in flight.
@@ -251,10 +281,10 @@ All names come from [WorkflowTypes.java](../contracts/src/main/java/com/occlet/i
 
 The worker learns what it can run from [worker-app/src/main/resources/application.yml](../worker-app/src/main/resources/application.yml). The Temporal Spring Boot starter reads `spring.temporal.workers`, creates a worker that polls task queue `issuance-dev`, and registers:
 
-- **Workflow classes:** `HelloWorkflowImpl`, `VirtualCardWorkflowImpl`, `ReissueWorkflowImpl` and `ReconciliationWorkflowImpl`. Temporal creates a new instance for each run, so these aren't Spring beans.
-- **Activity beans:** `helloActivities`, `cardActivities` and `reconciliationActivities`. These are Spring beans built in [WorkerApplication.java](../worker-app/src/main/java/com/occlet/issuance/worker/WorkerApplication.java), where the HTTP adapters and the platform records reader are plugged in.
+- **Workflow classes:** `HelloWorkflowImpl`, `VirtualCardWorkflowImpl`, `ReissueWorkflowImpl`, `ReconciliationWorkflowImpl` and the six physical implementations. Temporal creates a new instance for each run, so these aren't Spring beans.
+- **Activity beans:** `helloActivities`, `cardActivities`, `reconciliationActivities` and `physicalCardActivities`. These are Spring beans built in [WorkerApplication.java](../worker-app/src/main/java/com/occlet/issuance/worker/WorkerApplication.java), where the HTTP adapters and the platform records reader are plugged in.
 
-The five search attributes are registered on the server by the `--search-attribute` flags in [start-temporal.cmd](../infra/scripts/start-temporal.cmd). A workflow that sets an unregistered attribute fails, so both sides must agree.
+The eight search attributes are registered by the `--search-attribute` flags in [start-temporal.cmd](../infra/scripts/start-temporal.cmd) when the database is new, and by [register-search-attributes.cmd](../infra/scripts/register-search-attributes.cmd), which `start-all` runs, when it already exists. A workflow that sets an unregistered attribute fails, so both sides must agree.
 
 ### Called
 
@@ -265,6 +295,8 @@ Workflow code calls activities through **stubs**. A stub call doesn't run the me
 | `VirtualCardWorkflowImpl` | [VirtualCardWorkflowImpl.java:167](../workflows/src/main/java/com/occlet/issuance/workflows/VirtualCardWorkflowImpl.java#L167), four stubs (`reads`, `writes`, `compensations`, `bestEffort`) | `FAST_READ`, `WRITE_IDEMPOTENT`, `COMPENSATION`, `BEST_EFFORT` |
 | `ReissueWorkflowImpl` | [ReissueWorkflowImpl.java:32](../workflows/src/main/java/com/occlet/issuance/workflows/ReissueWorkflowImpl.java#L32), plus a child workflow stub at [line 52](../workflows/src/main/java/com/occlet/issuance/workflows/ReissueWorkflowImpl.java#L52) | `WRITE_IDEMPOTENT` |
 | `ReconciliationWorkflowImpl` | [ReconciliationWorkflowImpl.java:21-23](../workflows/src/main/java/com/occlet/issuance/workflows/ReconciliationWorkflowImpl.java#L21-L23) | `LONG_RUNNING_HEARTBEAT` and `BEST_EFFORT` |
+| Physical journeys | [JourneySupport](../workflows/src/main/java/com/occlet/issuance/workflows/JourneySupport.java), five stubs (`reads`, `writes`, `undo`, `bestEffort`, `heartbeating`) | All five profiles |
+| `RenewalSweepWorkflowImpl` | [RenewalSweepWorkflowImpl](../workflows/src/main/java/com/occlet/issuance/workflows/RenewalSweepWorkflowImpl.java) | `FAST_READ` |
 | `HelloWorkflowImpl` | [HelloWorkflowImpl.java](../workflows/src/main/java/com/occlet/issuance/workflows/HelloWorkflowImpl.java) | 5-second timeout, 3 attempts |
 
 The API is the only Temporal **client**. It never imports workflow classes and addresses everything by name:
@@ -272,15 +304,21 @@ The API is the only Temporal **client**. It never imports workflow classes and a
 | API call | Temporal operation | Code |
 |---|---|---|
 | `POST /v1/hello` | Start `HelloWorkflow` with ID `hello-{requestId}` and wait up to 10 seconds for its result | [HelloController.java](../api-app/src/main/java/com/occlet/issuance/api/HelloController.java) |
-| `POST /v1/card-requests` | Start `VirtualCardWorkflow` with workflow ID `card-{tenant}-{key}` | [CardRequestController.java:74](../api-app/src/main/java/com/occlet/issuance/api/CardRequestController.java#L74) |
-| `GET /v1/card-requests/{id}`, `GET /v1/reissues/{id}` | Query `progress` | [WorkflowCalls.java:51](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java#L51) |
-| `POST .../approvals`, `POST .../cancel` | Update `review` or `cancel` | [WorkflowCalls.java:83](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java#L83) |
-| `POST /v1/webhooks/processor` | Signal `processorEvent` | [WebhookController.java:54](../api-app/src/main/java/com/occlet/issuance/api/WebhookController.java#L54) |
-| `POST /v1/cards/{cardId}/reissue` | Start `ReissueWorkflow` with ID `reissue-{tenant}-{key}` | [ReissueController.java:80](../api-app/src/main/java/com/occlet/issuance/api/ReissueController.java#L80) |
-| `POST /v1/reconciliations` | Start `ReconciliationWorkflow` with ID `reconcile-{tenant}-{key}` | [ReconciliationController.java:69](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationController.java#L69) |
+| `POST /v1/card-requests` | Start `PhysicalCardWorkflow`, or for a virtual card (when enabled) `VirtualCardWorkflow`, with workflow ID `card-{tenant}-{key}` | [CardRequestController.java:114](../api-app/src/main/java/com/occlet/issuance/api/CardRequestController.java#L114) |
+| `GET /v1/card-requests/{id}`, `/v1/cases/{id}`, `/v1/renewals/{id}`, `/v1/reissues/{id}` | Query `progress` | [WorkflowCalls.java:61](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java#L61) |
+| `POST .../approvals`, `POST .../cancel` | Update `review` or `cancel` | [WorkflowCalls.java:93](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java#L93) |
+| `POST /v1/webhooks/processor` | Signal `processorEvent` | [WebhookController.java:99](../api-app/src/main/java/com/occlet/issuance/api/WebhookController.java#L99) |
+| `POST /v1/cards/{cardId}/reissue` | Start `PhysicalReissueWorkflow` with ID `card-{tenant}-{key}`, or for a virtual card (when enabled) `ReissueWorkflow` with ID `reissue-{tenant}-{key}` | [ReissueController.java:147](../api-app/src/main/java/com/occlet/issuance/api/ReissueController.java#L147) |
+| `GET /v1/card-requests` | List workflows | `WorkflowCalls.list` |
+| `POST .../otp` | Query, check with the OTP mock, then update `review` | `CardRequestController.checkOtp` |
+| `POST /v1/cards/{cardId}/replacement`, `/problems` | Start `CardReplacementWorkflow` or `CardRecoveryWorkflow` | [CardJourneyController](../api-app/src/main/java/com/occlet/issuance/api/CardJourneyController.java) |
+| `POST /v1/renewals/check` | Start `RenewalSweepWorkflow` | `CardJourneyController.renewalCheck` |
+| `POST /v1/webhooks/partner` | Signal `partnerEvent` | `WebhookController.partner` |
+| `POST /v1/webhooks/processor` with `ATM_CAPTURED` | Start `CardRecoveryWorkflow` | `WebhookController.atmCaptured` |
+| `POST /v1/reconciliations` | Start `ReconciliationWorkflow` with ID `reconcile-{tenant}-{key}` | [ReconciliationController.java:70](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationController.java#L70) |
 | `GET /v1/reconciliations/{key}` | Wait up to 1 second for the workflow result | `ReconciliationController.get` |
-| `POST /v1/reconciliations/schedule/trigger` | Trigger schedule `recon-{tenant}` | [ReconciliationController.java:101](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationController.java#L101) |
-| API startup | Create one schedule per tenant | [ReconciliationSchedules.java:50-69](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationSchedules.java#L50-L69) |
+| `POST /v1/reconciliations/schedule/trigger` | Trigger schedule `recon-{tenant}` | [ReconciliationController.java:105](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationController.java#L105) |
+| API startup | Create one reconciliation and one paused renewal schedule per tenant | [ReconciliationSchedules.java:50-69](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationSchedules.java#L50-L69) |
 
 The worker is also a client in one place: [TemporalPlatformRecords](../worker-app/src/main/java/com/occlet/issuance/worker/TemporalPlatformRecords.java) lists workflows to build the platform's card list for reconciliation.
 
@@ -291,12 +329,17 @@ Every workflow ID is built from the tenant and a caller-supplied key, so the sam
 | Workflow | ID | Reuse policy |
 |---|---|---|
 | Hello | `hello-{requestId}` | Reject duplicates |
-| Virtual card | `card-{tenant}-{Idempotency-Key}` | Reject duplicates |
+| Virtual card, and every physical journey | `card-{tenant}-{Idempotency-Key}` | Reject duplicates |
+| Recovery case | `case-{tenant}-{Idempotency-Key}`, or `case-{tenant}-atm-{from the event ID}` | Reject duplicates |
+| New card started by a case | `card-{tenant}-{caseId}-ri` (reissue) or `-rp` (replacement) | Reject duplicates |
+| Case started by a replacement | `case-{tenant}-{requestId}-rc` | Child default |
+| Renewal | `card-{tenant}-rn-{cardId}-{yyMM}` | Reject duplicates |
+| Renewal check | `renewal-sweep-{tenant}-{Idempotency-Key}`, or `...-scheduled-{time}` | Reject duplicates; set by the schedule |
 | Reissue | `reissue-{tenant}-{Idempotency-Key}` | Reject duplicates |
 | Replacement card (child of reissue) | `card-{tenant}-{Idempotency-Key}-new` | Child default |
 | On-demand reconciliation | `reconcile-{tenant}-{Idempotency-Key}` | Reject duplicates |
 | Scheduled reconciliation | `reconcile-{tenant}-nightly-{time}` (Temporal appends the time) | Set by the schedule |
-| Schedule | `recon-{tenant}` | |
+| Schedules | `recon-{tenant}`, `renewal-check-{tenant}` | |
 
 ## 6. Code flow: issuing a virtual card
 
@@ -367,29 +410,29 @@ If any step throws, `catch (ActivityFailure)` or `catch (StepRunner.Stop)` calls
 
 ### Callback signal
 
-1. The mock creates the card, and [CallbackSender.cardCreated](../mock-services/src/main/java/com/occlet/issuance/mock/CallbackSender.java#L59) schedules a webhook. It reads the tenant and request ID from the idempotency key `tenant:request:step`.
-2. [WebhookController.processor](../api-app/src/main/java/com/occlet/issuance/api/WebhookController.java#L41) checks the shared secret, builds workflow ID `card-{tenant}-{requestId}` (amendment A5), sends the signal and answers `202` at once.
+1. The mock creates the card, and [CallbackSender.cardCreated](../mock-services/src/main/java/com/occlet/issuance/mock/CallbackSender.java#L100) schedules a webhook. It reads the tenant and request ID from the idempotency key `tenant:request:step`.
+2. [WebhookController.processor](../api-app/src/main/java/com/occlet/issuance/api/WebhookController.java#L83) checks the shared secret, builds workflow ID `card-{tenant}-{requestId}` (amendment A5), sends the signal and answers `202` at once.
 3. Temporal records the signal in history and hands the worker a workflow task.
 4. [processorEvent](../workflows/src/main/java/com/occlet/issuance/workflows/VirtualCardWorkflowImpl.java#L132) ignores event IDs it has already seen, and adds the card ID to `confirmedCardIds`. A signal that arrives before the wait starts is simply kept.
 
 ### Timer
 
-[awaitProcessorConfirmation](../workflows/src/main/java/com/occlet/issuance/workflows/VirtualCardWorkflowImpl.java#L114) calls [StepRunner.waitFor](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L129), which uses `Workflow.await(timeout, condition)` at [line 132](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L132). That creates a durable timer in Temporal, not a sleeping thread. The worker can restart while it waits.
+[awaitProcessorConfirmation](../workflows/src/main/java/com/occlet/issuance/workflows/VirtualCardWorkflowImpl.java#L114) calls [StepRunner.waitFor](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L252), which uses `Workflow.await(timeout, condition)` at [line 267](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L267). That creates a durable timer in Temporal, not a sleeping thread. The worker can restart while it waits.
 
 The timeout comes from `TenantSettings.confirmationTimeoutSeconds`. The API reads it from its `application.yml` (10 seconds per tenant) and passes it in as workflow input, so the workflow never reads configuration itself. If it's missing, the workflow uses 30 seconds.
 
 ### Updates: review and cancel
 
-1. [WorkflowCalls.update](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java#L76) sends the update with a 5-second deadline, so a missing worker gives `503` instead of a hung request.
-2. The workflow first runs the **validator**: [validateDecision](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L176) or [validateCancel](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L200). If it throws, the update is rejected before anything enters history, and the API returns `409` with the reason, such as `ACTION_NOT_ALLOWED` or `CANNOT_CANCEL`.
-3. If the validator passes, the **handler** runs: [decide](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L191) stores the decision, or [requestCancel](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L209) sets the cancel flag. Its return value goes back to the caller.
-4. The main workflow code, waiting in [park](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L154) at `Workflow.await` ([line 163](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L163)), wakes up and acts on the decision.
+1. [WorkflowCalls.update](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java#L86) sends the update with a 5-second deadline, so a missing worker gives `503` instead of a hung request.
+2. The workflow first runs the **validator**: [validateDecision](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L446) or [validateCancel](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L489). If it throws, the update is rejected before anything enters history, and the API returns `409` with the reason, such as `ACTION_NOT_ALLOWED` or `CANNOT_CANCEL`.
+3. If the validator passes, the **handler** runs: [decide](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L480) stores the decision, or [requestCancel](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L498) sets the cancel flag. Its return value goes back to the caller.
+4. The main workflow code, waiting in [park](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L367) at `Workflow.await` ([line 381](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L381)), wakes up and acts on the decision.
 
 Why some are signals and some are updates: a processor callback is fire-and-forget, so it's a signal. An operator needs to be told whether the decision was accepted, so decisions and cancels are updates.
 
 ## 8. Heartbeats
 
-Heartbeats are used by one activity, [ReconciliationActivitiesImpl.reconcile](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L48). It pages through every processor card, which can take minutes, so it reports progress as it goes.
+Heartbeats are used by two activities. `preparePrintData` (physical cards, step 27) heartbeats after each of 5 chunks and resumes at the next one; scenario tp09 kills the worker in the middle. The rest of this section describes the other, [ReconciliationActivitiesImpl.reconcile](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L50). It pages through every processor card, which can take minutes, so it reports progress as it goes.
 
 ### How it is wired
 
@@ -397,10 +440,10 @@ Heartbeats are used by one activity, [ReconciliationActivitiesImpl.reconcile](..
 |---|---|---|
 | Heartbeat timeout | [RetryProfile.java:17](../engine-core/src/main/java/com/occlet/issuance/engine/RetryProfile.java#L17) `LONG_RUNNING_HEARTBEAT`, applied at [line 47](../engine-core/src/main/java/com/occlet/issuance/engine/RetryProfile.java#L47) | 5 seconds without a heartbeat means the worker is presumed dead. Each attempt may take up to 10 minutes. There are 5 attempts, starting 1 second apart and backing off to at most 10 seconds. |
 | Stub with that profile | [ReconciliationWorkflowImpl.java:21](../workflows/src/main/java/com/occlet/issuance/workflows/ReconciliationWorkflowImpl.java#L21) | Every `reconcile` call uses these options |
-| Resume point | [ReconciliationActivitiesImpl.java:50](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L50) `getHeartbeatDetails(Progress.class)` | Reads the last recorded progress. It's empty on the first attempt. |
-| Heartbeats around the platform load | [lines 52 and 55](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L52-L55) | Before and after loading the platform's records, so a slow load isn't mistaken for a dead worker |
-| Heartbeat per page | [ReconciliationActivitiesImpl.java:78](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L78) `context.heartbeat(progress)` | Sent after every page |
-| Progress payload | [Progress record, line 41](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L41) | Cursor (last card ID read), cards counted, pages read, discrepancies so far. IDs and counts only, never card data. |
+| Resume point | [ReconciliationActivitiesImpl.java:52](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L52) `getHeartbeatDetails(Progress.class)` | Reads the last recorded progress. It's empty on the first attempt. |
+| Heartbeats around the platform load | [lines 54 and 57](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L54-L57) | Before and after loading the platform's records, so a slow load isn't mistaken for a dead worker |
+| Heartbeat per page | [ReconciliationActivitiesImpl.java:80](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L80) `context.heartbeat(progress)` | Sent after every page |
+| Progress payload | [Progress record, line 41](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L43) | Cursor (last card ID read), cards counted, pages read, discrepancies so far. IDs and counts only, never card data. |
 
 ### When heartbeats happen
 
@@ -442,7 +485,12 @@ Every Java package is `com.occlet.issuance.<module>`. Paths below are relative t
 | [.gitignore](../.gitignore) | Ignores `.tools/`, `target/`, the SQLite files, IDE files and secrets |
 | `.tools/` (not in git) | Local toolchain: `jdk\jdk-25...`, `maven\apache-maven-3.10.2`, `temporal\temporal.exe`, and `temporal-dev.db`. Setup is in the [README](../README.md#setup) |
 | [README.md](../README.md) | Setup, run commands, Postman, operator actions, failure injection |
-| [docs/design-amendments.md](design-amendments.md) | Corrections A1 to A12 to the original design, temporary behaviours, and platform versions |
+| [docs/USER_GUIDE.md](USER_GUIDE.md), [DEMO.md](DEMO.md) | How to use the application, and a presenter's script |
+| [docs/APPLICATION_FLOW.md](APPLICATION_FLOW.md) | Flow diagrams of every journey |
+| [docs/CHANGES_MILESTONE_4.md](CHANGES_MILESTONE_4.md) | What Milestone 4 changed |
+| [docs/PHYSICAL_CARD_SPEC.md](PHYSICAL_CARD_SPEC.md), [PHYSICAL_CARD_PLAN.md](PHYSICAL_CARD_PLAN.md) | Business rules, and where each step lives |
+| [docs/frontend-context.md](frontend-context.md) | The API for a frontend |
+| [docs/design-amendments.md](design-amendments.md) | Corrections A1 to A24 to the original design, temporary behaviours, and platform versions |
 | `docs/architecture.md` | This document |
 
 ### 9.2 `contracts`: shared records and names
@@ -453,23 +501,23 @@ No logic and no dependencies on other modules. Every record here can appear in w
 |---|---|
 | [CardRequest](../contracts/src/main/java/com/occlet/issuance/contracts/CardRequest.java) | `VirtualCardWorkflow` input: request ID, tenant, card type, product, customer ref, account ref, spend limit in minor units, `TenantSettings`. A 7-argument constructor leaves settings empty. New fields must be optional, so runs already in flight still deserialize. |
 | [TenantSettings](../contracts/src/main/java/com/occlet/issuance/contracts/TenantSettings.java) | Per-tenant settings passed in as input. Today only `confirmationTimeoutSeconds` |
-| [CardType](../contracts/src/main/java/com/occlet/issuance/contracts/CardType.java) | `VIRTUAL`, `PHYSICAL`, `AGENTIC`. Only `VIRTUAL` is accepted today |
-| [CardStatus](../contracts/src/main/java/com/occlet/issuance/contracts/CardStatus.java) | `REQUESTED`, `KYC_PASSED`, `CREATED`, `ACTIVE`, `REJECTED`, `CANCELLED`, `UNDER_REVIEW`, `BLOCKED`, plus `PERSONALIZED`, `IN_PRODUCTION`, `SHIPPED`, `DELIVERED` reserved for physical cards |
+| [CardType](../contracts/src/main/java/com/occlet/issuance/contracts/CardType.java) | `VIRTUAL`, `PHYSICAL`, `AGENTIC`. `PHYSICAL` is accepted, and `VIRTUAL` only when switched on |
+| [CardStatus](../contracts/src/main/java/com/occlet/issuance/contracts/CardStatus.java) | All card states: the virtual ones, and for physical cards `PERSONALIZED`, `IN_PRODUCTION`, `PRODUCTION_FAILED`, `PRODUCED`, `SHIPPED`, `RETURNED`, `DELIVERED`, `TEMP_LOCKED`, `BLOCKED`, `REPLACED`, `EXPIRED`, `CLOSED` |
 | [CardRef](../contracts/src/main/java/com/occlet/issuance/contracts/CardRef.java) | Card ID and token. Never a card number |
 | [KycDecision](../contracts/src/main/java/com/occlet/issuance/contracts/KycDecision.java) | `APPROVED`, `REJECTED`, `NEEDS_REVIEW` |
 | [WorkflowOutcome](../contracts/src/main/java/com/occlet/issuance/contracts/WorkflowOutcome.java) | Final result of card and reissue workflows: status, reason code, card |
-| [CardProgress](../contracts/src/main/java/com/occlet/issuance/contracts/CardProgress.java) | What the `progress` query returns: status, reason, card, step list, `pendingReview`, `finished` |
-| [StepRecord](../contracts/src/main/java/com/occlet/issuance/contracts/StepRecord.java) | One line of progress: step name, state, last error code, start and finish times |
-| [StepState](../contracts/src/main/java/com/occlet/issuance/contracts/StepState.java) | `PENDING`, `RUNNING`, `WAITING`, `PARKED`, `DONE`, `FAILED`, `COMPENSATING`, `COMPENSATED` |
-| [StepNames](../contracts/src/main/java/com/occlet/issuance/contracts/StepNames.java) | The 13 step names. They are part of idempotency keys, so renaming one is breaking |
+| [CardProgress](../contracts/src/main/java/com/occlet/issuance/contracts/CardProgress.java) | What the `progress` query returns: status, reason, card, step list, `pendingReview`, `finished`, and for physical journeys `requestStatus`, `journey` and `facts` |
+| [StepRecord](../contracts/src/main/java/com/occlet/issuance/contracts/StepRecord.java) | One line of progress: step name, state, last error code, times, and for physical journeys spec ID, stage, parent, attempt, who is awaited and a note |
+| [StepState](../contracts/src/main/java/com/occlet/issuance/contracts/StepState.java) | `PENDING`, `RUNNING`, `WAITING`, `PARKED`, `DONE`, `FAILED`, `COMPENSATING`, `COMPENSATED`, `SKIPPED` |
+| [StepNames](../contracts/src/main/java/com/occlet/issuance/contracts/StepNames.java) | The 13 virtual step names. Physical ones are in `JourneyPlans`. They are part of idempotency keys, so renaming one is breaking |
 | [ErrorTypes](../contracts/src/main/java/com/occlet/issuance/contracts/ErrorTypes.java) | Every failure type and reason code, including the update rejections `NO_REVIEW_PENDING`, `ACTION_NOT_ALLOWED`, `CANNOT_CANCEL`, `ALREADY_FINISHED` |
-| [WorkflowTypes](../contracts/src/main/java/com/occlet/issuance/contracts/WorkflowTypes.java) | Names of the 4 workflows, the `progress` query, the `processorEvent` signal and the `review` and `cancel` updates |
-| [SearchAttributeNames](../contracts/src/main/java/com/occlet/issuance/contracts/SearchAttributeNames.java) | `TenantId`, `CardId`, `CardType`, `CardStatus`, `RequestId`. Visible without decryption, so never sensitive |
+| [WorkflowTypes](../contracts/src/main/java/com/occlet/issuance/contracts/WorkflowTypes.java) | Names of the 10 workflows, the query, signals and updates; the workflow ID rules; and `CARD_ISSUING`, the types reconciliation reads |
+| [SearchAttributeNames](../contracts/src/main/java/com/occlet/issuance/contracts/SearchAttributeNames.java) | The eight names. Visible without decryption, so never sensitive |
 | [ProcessorEvent](../contracts/src/main/java/com/occlet/issuance/contracts/ProcessorEvent.java) | Signal payload: event ID (for de-duplication), card ID, type (`CARD_CREATED`) |
-| [ReviewKind](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewKind.java) | Why a request is parked. `allows(action)` says which actions fit: `KYC_REVIEW` and `CONFIRMATION_TIMEOUT` take `APPROVE` or `REJECT`, `RETRIES_EXHAUSTED` takes `RETRY` or `CANCEL` |
-| [ReviewAction](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewAction.java) | `APPROVE`, `REJECT`, `RETRY`, `CANCEL` |
-| [ReviewItem](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewItem.java) | The pending review shown in progress: kind, step, reason, parked since |
-| [ReviewDecision](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewDecision.java), [ReviewOutcome](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewOutcome.java) | `review` update input (action, reviewer) and result (kind, action) |
+| [ReviewKind](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewKind.java) | Why a request is parked: 24 kinds, each with its actor, allowed actions and accepted rejection reasons |
+| [ReviewAction](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewAction.java) | Every action. `approves()` marks those the raiser of a request may not take |
+| [ReviewItem](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewItem.java) | The pending decision shown in progress: kind, step, reason, since when, actor, allowed actions, the check's result, accepted reasons, deadline |
+| [ReviewDecision](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewDecision.java), [ReviewOutcome](../contracts/src/main/java/com/occlet/issuance/contracts/ReviewOutcome.java) | `review` update input (action, reviewer, role, reason code, limit, controls, note) and result (kind, action) |
 | [CancelRequest](../contracts/src/main/java/com/occlet/issuance/contracts/CancelRequest.java), [CancelOutcome](../contracts/src/main/java/com/occlet/issuance/contracts/CancelOutcome.java) | `cancel` update input (optional reason) and result (`accepted`) |
 | [ReissueReason](../contracts/src/main/java/com/occlet/issuance/contracts/ReissueReason.java) | `LOST`, `STOLEN`, `DAMAGED`, `EXPIRED`. `blocksOldCard()` is true for lost and stolen |
 | [ReissueRequest](../contracts/src/main/java/com/occlet/issuance/contracts/ReissueRequest.java) | Reissue input: request ID, tenant, old card ID, reason, and the replacement's `CardRequest` |
@@ -477,6 +525,18 @@ No logic and no dependencies on other modules. Every record here can appear in w
 | [ReconciliationReport](../contracts/src/main/java/com/occlet/issuance/contracts/ReconciliationReport.java) | Result: tenant, business date, processor and platform card counts, pages read, total discrepancies, and the first 50 listed |
 | [Discrepancy](../contracts/src/main/java/com/occlet/issuance/contracts/Discrepancy.java) | Card ID, type (`UNKNOWN_TO_PLATFORM`, `MISSING_AT_PROCESSOR`, `STATUS_MISMATCH`), and both statuses |
 | [HelloRequest](../contracts/src/main/java/com/occlet/issuance/contracts/HelloRequest.java), [HelloResult](../contracts/src/main/java/com/occlet/issuance/contracts/HelloResult.java) | Milestone 1 sample input and output |
+| [PhysicalCardRequest](../contracts/src/main/java/com/occlet/issuance/contracts/PhysicalCardRequest.java) | Issuance input: everything the wizard submits, as references, with consent version and time, decision mode, pace and policy |
+| [CardChangeRequest](../contracts/src/main/java/com/occlet/issuance/contracts/CardChangeRequest.java) | Input of replacement, reissue and renewal. The card's own details are read from the processor. |
+| [RecoveryRequest](../contracts/src/main/java/com/occlet/issuance/contracts/RecoveryRequest.java) | Case input. [ProblemReason](../contracts/src/main/java/com/occlet/issuance/contracts/ProblemReason.java) is the reason, and `atRisk()` is true for lost, stolen, fraud and not received |
+| [RenewalSweepRequest](../contracts/src/main/java/com/occlet/issuance/contracts/RenewalSweepRequest.java) | Renewal check input, with the cursor and totals carried when it continues as new |
+| [JourneyPolicy](../contracts/src/main/java/com/occlet/issuance/contracts/JourneyPolicy.java) | Waits, attempt limits, fees, renewal lead time and PIN carry-over. `resolved()` fills the defaults |
+| [PartnerEvent](../contracts/src/main/java/com/occlet/issuance/contracts/PartnerEvent.java) | Signal payload. `ref` names the order it answers |
+| [CardSuperseded](../contracts/src/main/java/com/occlet/issuance/contracts/CardSuperseded.java) | Signal from a case to a journey |
+| [RequestStatus](../contracts/src/main/java/com/occlet/issuance/contracts/RequestStatus.java) | The request's own status |
+| [Actor](../contracts/src/main/java/com/occlet/issuance/contracts/Actor.java) | Who decides. With [Journey](../contracts/src/main/java/com/occlet/issuance/contracts/Journey.java), [DecisionMode](../contracts/src/main/java/com/occlet/issuance/contracts/DecisionMode.java) and [FundingType](../contracts/src/main/java/com/occlet/issuance/contracts/FundingType.java) |
+| [RejectReasons](../contracts/src/main/java/com/occlet/issuance/contracts/RejectReasons.java) | Reason codes accepted with each kind of rejection |
+| [CardInfo](../contracts/src/main/java/com/occlet/issuance/contracts/CardInfo.java) | A card's current state. [ExpiringPage](../contracts/src/main/java/com/occlet/issuance/contracts/ExpiringPage.java) is a page of them |
+| [CheckResult](../contracts/src/main/java/com/occlet/issuance/contracts/CheckResult.java) | A partner check's outcome, with a limit for credit |
 
 ### 9.3 `ports`: interfaces to external systems
 
@@ -488,6 +548,13 @@ No logic and no dependencies on other modules. Every record here can appear in w
 | [PlatformRecordsPort](../ports/src/main/java/com/occlet/issuance/ports/PlatformRecordsPort.java) | `cardStatuses(tenant)`: card ID to status for every card the platform issued |
 | [CardPage](../ports/src/main/java/com/occlet/issuance/ports/CardPage.java) | One page of processor cards and the cursor for the next page, or null on the last |
 | [PortException](../ports/src/main/java/com/occlet/issuance/ports/PortException.java) | Sealed class with `Business`, `Technical` and `Ambiguous`. Messages carry codes only |
+| [CoreBankingPort](../ports/src/main/java/com/occlet/issuance/ports/CoreBankingPort.java) | Open applications, account check, eligibility, address, card account, fees |
+| [ScreeningPort](../ports/src/main/java/com/occlet/issuance/ports/ScreeningPort.java) | Sanctions and fraud |
+| [CreditPort](../ports/src/main/java/com/occlet/issuance/ports/CreditPort.java) | Credit assessment |
+| [BureauPort](../ports/src/main/java/com/occlet/issuance/ports/BureauPort.java) | Batch, submit, pack, reconcile, and one chunk of print data |
+| [CourierPort](../ports/src/main/java/com/occlet/issuance/ports/CourierPort.java) | Dispatch, redispatch, destroy |
+| [OtpPort](../ports/src/main/java/com/occlet/issuance/ports/OtpPort.java) | Send and reset. Checking is done by the API (A18) |
+| [CardLifecyclePort](../ports/src/main/java/com/occlet/issuance/ports/CardLifecyclePort.java) | Physical card creation, operations, state and expiring cards at the processor |
 
 ### 9.4 `engine-core`: helpers that run inside workflows
 
@@ -495,23 +562,35 @@ No logic and no dependencies on other modules. Every record here can appear in w
 
 | Method | Line | Purpose |
 |---|---|---|
-| `StepRunner(plannedSteps)` | [59](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L59) | Starts every planned step as `PENDING`, so the progress view shows the whole plan |
-| `run`, `call` | [65](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L65), [72](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L72) | Runs one step: `RUNNING`, then `DONE` or `FAILED`, with timestamps and error code. Optionally moves card status. |
-| `callOrPark`, `runOrPark` | [93](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L93), [109](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L109) | Like `call`, but when retries run out it parks for an operator. `RETRY` loops back and runs the step again with the same idempotency key. `CANCEL` throws `Stop`. Business failures are still thrown. |
-| `runBestEffort` | [117](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L117) | Records a failure and logs a warning, but never fails the workflow |
-| `waitFor` | [129](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L129) | Waits for a condition or a timer. Returns `false` if the timer won. Step shows `WAITING`. A cancel ends the wait. |
-| `markDone` | [140](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L140) | Marks a step done after a wait or review resolves it |
-| `park` | [154](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L154) | Sets `pendingReview`, moves status to `UNDER_REVIEW`, and waits for a decision, a cancel, or a condition such as a late callback. Then restores the earlier status. Returns `APPROVE` if the condition resolved it. |
-| `validateDecision`, `decide` | [176](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L176), [191](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L191) | Validator and handler for the `review` update. Rejects with `ALREADY_FINISHED`, `NO_REVIEW_PENDING`, `INVALID_REQUEST` or `ACTION_NOT_ALLOWED`. |
-| `validateCancel`, `requestCancel` | [200](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L200), [209](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L209) | Validator and handler for the `cancel` update. Rejects with `ALREADY_FINISHED`, or `CANNOT_CANCEL` after the point of no return. |
-| `throwIfCancelRequested` | [215](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L215) | Called between steps. Throws `Stop(CANCELLED, CANCELLED_BY_REQUEST)`. |
-| `markPointOfNoReturn` | [221](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L221) | From here on, cancel is refused |
-| `compensateWith` | [231](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L231) | Adds an undo step to the SDK `Saga`, wrapped so it shows `COMPENSATING`, then `COMPENSATED` or `FAILED`, in progress |
-| `compensateAndEnd(ActivityFailure)` | [251](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L251) | A business failure ends `REJECTED` with its code. A technical one ends `CANCELLED` with `RETRIES_EXHAUSTED`. |
-| `compensateAndEnd(Stop)` | [257](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L257) | Runs undo steps in reverse. If any undo fails, ends `UNDER_REVIEW` with `COMPENSATION_FAILED`, because the SDK `Saga` doesn't report this in `continueWithError` mode. |
-| `recordCard`, `moveTo` | [271](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L271), [276](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L276) | Upsert the `CardId` and `CardStatus` search attributes |
-| `end`, `progress` | [283](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L283), [290](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L290) | Final outcome, and the snapshot returned by the `progress` query |
+| `StepRunner(plannedSteps)` | [114](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L114) | Starts every planned step as `PENDING`, so the progress view shows the whole plan |
+| `run`, `call` | [161](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L161), [168](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L168) | Runs one step: `RUNNING`, then `DONE` or `FAILED`, with timestamps and error code. Optionally moves card status. |
+| `callOrPark`, `runOrPark` | [201](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L201), [217](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L217) | Like `call`, but when retries run out it parks for an operator. `RETRY` loops back and runs the step again with the same idempotency key. `CANCEL` throws `Stop`. Business failures are still thrown. |
+| `runBestEffort` | [240](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L240) | Records a failure and logs a warning, but never fails the workflow |
+| `waitFor` | [252](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L252) | Waits for a condition or a timer. Returns `false` if the timer won. Step shows `WAITING`. A cancel ends the wait. |
+| `markDone` | [287](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L287) | Marks a step done after a wait or review resolves it |
+| `park` | [367](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L367) | Sets `pendingReview`, moves status to `UNDER_REVIEW`, and waits for a decision, a cancel, or a condition such as a late callback. Then restores the earlier status. Returns `APPROVE` if the condition resolved it. |
+| `validateDecision`, `decide` | [446](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L446), [480](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L480) | Validator and handler for the `review` update. Rejects with `ALREADY_FINISHED`, `NO_REVIEW_PENDING`, `INVALID_REQUEST` or `ACTION_NOT_ALLOWED`. |
+| `validateCancel`, `requestCancel` | [489](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L489), [498](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L498) | Validator and handler for the `cancel` update. Rejects with `ALREADY_FINISHED`, or `CANNOT_CANCEL` after the point of no return. |
+| `throwIfCancelRequested` | [504](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L504) | Called between steps. Throws `Stop(CANCELLED, CANCELLED_BY_REQUEST)`. |
+| `markPointOfNoReturn` | [517](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L517) | From here on, cancel is refused |
+| `compensateWith` | [531](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L531) | Adds an undo step to the SDK `Saga`, wrapped so it shows `COMPENSATING`, then `COMPENSATED` or `FAILED`, in progress |
+| `compensateAndEnd(ActivityFailure)` | [556](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L556) | A business failure ends `REJECTED` with its code. A technical one ends `CANCELLED` with `RETRIES_EXHAUSTED`. |
+| `compensateAndEnd(Stop)` | [562](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L562) | Runs undo steps in reverse. If any undo fails, ends `UNDER_REVIEW` with `COMPENSATION_FAILED`, because the SDK `Saga` doesn't report this in `continueWithError` mode. |
+| `recordCard`, `moveTo` | [576](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L576), [589](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L589) | Upsert the `CardId` and `CardStatus` search attributes |
+| `end`, `progress` | [606](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L606), [635](../engine-core/src/main/java/com/occlet/issuance/engine/StepRunner.java#L635) | Final outcome, and the snapshot returned by the `progress` query |
 | `Stop` | | Exception that ends the normal sequence with a given status and reason. Built without a stack trace |
+
+**Two modes.** `new StepRunner(names)` is the virtual flow, unchanged. `StepRunner.forJourney(journey, plan)` is for physical journeys and adds:
+
+| Method | Purpose |
+|---|---|
+| `auto`, `autoRun` | An automatic step: cancel check, demo pace, then run or park |
+| `decide(kind, step, ...)` | Parks for the kind's actor and returns the whole decision, or null when its time is up |
+| `setInterruption` | Something outside that ends every wait, such as a case taking over the card |
+| `skip`, `recordDone`, `note`, `attempt`, `fact`, `watching` | What the progress list shows |
+| `setRaisedBy`, `setPaceSeconds`, `pace` | Separation of duties, and the durable demo pace |
+
+**[PlannedStep](../engine-core/src/main/java/com/occlet/issuance/engine/PlannedStep.java)**: a step's name, specification ID, stage and parent. **[PlatformDataConverter](../engine-core/src/main/java/com/occlet/issuance/engine/PlatformDataConverter.java)**: the JSON converter the API and worker share, which ignores unknown fields (A21).
 
 **[RetryProfile](../engine-core/src/main/java/com/occlet/issuance/engine/RetryProfile.java)**: named activity options. All back off by a factor of 2.
 
@@ -521,9 +600,9 @@ No logic and no dependencies on other modules. Every record here can appear in w
 | `WRITE_IDEMPOTENT` | 5 s | 1 s | 60 s | 6 (about 31 s in total) | KYC, create, limits, activate, block, link |
 | `COMPENSATION` | 5 s | 1 s | 30 s | 10 | Cancel card, reset limits, deactivate |
 | `BEST_EFFORT` | 5 s | 1 s | 5 s | 3 | Notifications |
-| `LONG_RUNNING_HEARTBEAT` | 10 min, heartbeat 5 s | 1 s | 10 s | 5 | Reconciliation |
+| `LONG_RUNNING_HEARTBEAT` | 10 min, heartbeat 5 s | 1 s | 10 s | 5 | Reconciliation, print data |
 
-**[CardSearchAttributes](../engine-core/src/main/java/com/occlet/issuance/engine/CardSearchAttributes.java)**: typed keyword keys for the five search attributes. `initial(request)` builds `TenantId`, `CardType`, `CardStatus=REQUESTED` and `RequestId` for a new card workflow.
+**[CardSearchAttributes](../engine-core/src/main/java/com/occlet/issuance/engine/CardSearchAttributes.java)**: typed keyword keys for the eight search attributes. `journey(...)` builds the start attributes of a physical journey or case. `initial(request)` builds `TenantId`, `CardType`, `CardStatus=REQUESTED` and `RequestId` for a new card workflow.
 
 ### 9.5 `activities-api`: activity definitions
 
@@ -533,6 +612,8 @@ No logic and no dependencies on other modules. Every record here can appear in w
 | [ReconciliationActivities](../activities-api/src/main/java/com/occlet/issuance/activities/api/ReconciliationActivities.java) | `reconcile(ReconcileCommand)`, the heartbeating activity |
 | [HelloActivities](../activities-api/src/main/java/com/occlet/issuance/activities/api/HelloActivities.java) | `composeGreeting(name)` |
 | [RequestScope](../activities-api/src/main/java/com/occlet/issuance/activities/api/RequestScope.java) | Tenant and request ID, the base of every idempotency key |
+| [PhysicalCardActivities](../activities-api/src/main/java/com/occlet/issuance/activities/api/PhysicalCardActivities.java) | 21 methods for physical journeys |
+| [StepCommand](../activities-api/src/main/java/com/occlet/issuance/activities/api/StepCommand.java) | Their input: scope, step (with an attempt suffix when it repeats, such as `submitToBureau-2`), card and parameters |
 | [CardCommand](../activities-api/src/main/java/com/occlet/issuance/activities/api/CardCommand.java), [SetLimitsCommand](../activities-api/src/main/java/com/occlet/issuance/activities/api/SetLimitsCommand.java), [LinkCommand](../activities-api/src/main/java/com/occlet/issuance/activities/api/LinkCommand.java), [NotificationCommand](../activities-api/src/main/java/com/occlet/issuance/activities/api/NotificationCommand.java), [ReconcileCommand](../activities-api/src/main/java/com/occlet/issuance/activities/api/ReconcileCommand.java) | Activity inputs. Each carries a `RequestScope` plus what the step needs, such as card ID, limit or business date |
 
 ### 9.6 `activities`: activity implementations
@@ -549,8 +630,10 @@ Each activity builds an idempotency key, calls one port, and maps any failure. I
 | [activateCard](../activities/src/main/java/com/occlet/issuance/activities/CardActivitiesImpl.java#L82), [deactivateCard](../activities/src/main/java/com/occlet/issuance/activities/CardActivitiesImpl.java#L88) | `activate`, `deactivate` | same as method |
 | [sendNotification](../activities/src/main/java/com/occlet/issuance/activities/CardActivitiesImpl.java#L94) | `NotificationPort.send` | `sendNotification` |
 | [blockCard](../activities/src/main/java/com/occlet/issuance/activities/CardActivitiesImpl.java#L100), [linkReplacement](../activities/src/main/java/com/occlet/issuance/activities/CardActivitiesImpl.java#L106) | `block`, `linkReplacement` | `blockOldCard`, `linkCards` |
-| [reconcile](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L48) | `listCards` per page, plus `PlatformRecordsPort.cardStatuses` | none, reads only |
+| [reconcile](../activities/src/main/java/com/occlet/issuance/activities/ReconciliationActivitiesImpl.java#L50) | `listCards` per page, plus `PlatformRecordsPort.cardStatuses` | none, reads only |
 | [HelloActivitiesImpl.composeGreeting](../activities/src/main/java/com/occlet/issuance/activities/HelloActivitiesImpl.java) | none | none |
+
+**[PhysicalCardActivitiesImpl](../activities/src/main/java/com/occlet/issuance/activities/PhysicalCardActivitiesImpl.java)** does the same for physical journeys. `checkCompleteness` checks the request without a partner, and `preparePrintData` heartbeats.
 
 Supporting classes:
 
@@ -560,7 +643,7 @@ Supporting classes:
 **How `reconcile` compares:** it loads the platform's cards into a sorted map, then reads processor pages in card ID order.
 
 - A processor card the platform doesn't know is `UNKNOWN_TO_PLATFORM`.
-- A card active on one side but not the other is `STATUS_MISMATCH`. A card blocked at the processor isn't a mismatch with an `ACTIVE` issuance record, because blocking is a later lifecycle action, such as a reissue.
+- A card active on one side but not the other is `STATUS_MISMATCH`. A card later locked, blocked, replaced, expired or closed at the processor isn't a mismatch with an `ACTIVE` issuance record.
 - Platform cards inside a page's range but absent from it, and any left after the last page, are `MISSING_AT_PROCESSOR`.
 
 It never holds every processor ID in memory. It lists at most 50 discrepancies but counts them all, and an empty page isn't counted as a page read.
@@ -576,6 +659,13 @@ It never holds every processor ID in memory. It lists at most 50 discrepancies b
 | [ReconciliationWorkflow](../workflows/src/main/java/com/occlet/issuance/workflows/ReconciliationWorkflow.java) | Interface: `run` |
 | [ReconciliationWorkflowImpl](../workflows/src/main/java/com/occlet/issuance/workflows/ReconciliationWorkflowImpl.java) | Works out yesterday's date (UTC) from workflow time, not the wall clock, so replay gives the same date. Uses page size 50 if none is given. Calls the heartbeating `reconcile`, then sends a best-effort `RECONCILIATION_SUMMARY` notification keyed by the run ID |
 | [HelloWorkflow](../workflows/src/main/java/com/occlet/issuance/workflows/HelloWorkflow.java), [HelloWorkflowImpl](../workflows/src/main/java/com/occlet/issuance/workflows/HelloWorkflowImpl.java) | Milestone 1 sample: one activity call |
+| [PhysicalCardWorkflow(Impl)](../workflows/src/main/java/com/occlet/issuance/workflows/PhysicalCardWorkflowImpl.java) | Issuance, steps 1 to 47 |
+| [CardRecoveryWorkflow(Impl)](../workflows/src/main/java/com/occlet/issuance/workflows/CardRecoveryWorkflowImpl.java) | A problem case, C1 to C12 |
+| [CardReplacementWorkflow(Impl)](../workflows/src/main/java/com/occlet/issuance/workflows/CardReplacementWorkflowImpl.java) | P1 to P14 |
+| [PhysicalReissueWorkflow(Impl)](../workflows/src/main/java/com/occlet/issuance/workflows/PhysicalReissueWorkflowImpl.java) | I1 to I15 |
+| [CardRenewalWorkflow(Impl)](../workflows/src/main/java/com/occlet/issuance/workflows/CardRenewalWorkflowImpl.java) | N1 to N14 |
+| [RenewalSweepWorkflow(Impl)](../workflows/src/main/java/com/occlet/issuance/workflows/RenewalSweepWorkflowImpl.java) | The renewal check |
+| Shared: `PhysicalJourney`, `JourneySupport`, `JourneyPlans`, `Fulfilment`, `PhysicalFulfilment`, `ActivationStage`, `CardChangeSupport` | [Section 14.2](#142-how-the-code-is-shared) |
 
 ### 9.8 `adapters-http`: HTTP implementations of the ports
 
@@ -585,47 +675,66 @@ It never holds every processor ID in memory. It lists at most 50 discrepancies b
 | [HttpKycAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpKycAdapter.java) | `POST /kyc/checks`. An unknown decision is `Technical MALFORMED_RESPONSE` |
 | [HttpCardProcessorAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpCardProcessorAdapter.java) | Maps each port method to a `/processor/cards...` endpoint. URL-encodes card IDs. A create response without card ID or token is `Technical MALFORMED_RESPONSE` |
 | [HttpNotificationAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpNotificationAdapter.java) | `POST /notifications` |
+| [HttpCoreBankingAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpCoreBankingAdapter.java) | `/core-banking/*` |
+| [HttpScreeningAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpScreeningAdapter.java) | `/screening/*` and `/credit/assessments` |
+| [HttpFulfilmentAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpFulfilmentAdapter.java) | `/bureau/*`, `/courier/*`, `/otp/send` and `/otp/reset` |
+| [HttpCardLifecycleAdapter](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/HttpCardLifecycleAdapter.java) | `/processor/*` for physical cards |
+| [Bodies](../adapters-http/src/main/java/com/occlet/issuance/adapters/http/Bodies.java) | Request and response helpers |
 
 ### 9.9 `worker-app`: the worker process
 
 | File | Contents |
 |---|---|
 | [WorkerApplication](../worker-app/src/main/java/com/occlet/issuance/worker/WorkerApplication.java) | Spring Boot app with no web server. Builds one `JsonHttpClient` for the mocks, and the `helloActivities`, `cardActivities` and `reconciliationActivities` beans with their adapters |
-| [TemporalPlatformRecords](../worker-app/src/main/java/com/occlet/issuance/worker/TemporalPlatformRecords.java) | `PlatformRecordsPort` backed by Temporal visibility. Lists `VirtualCardWorkflow` runs for the tenant and returns each `CardId` with its `CardStatus`. Checks the tenant ID's format before building the query. Any failure is `Technical PLATFORM_RECORDS_UNAVAILABLE` |
+| [TemporalPlatformRecords](../worker-app/src/main/java/com/occlet/issuance/worker/TemporalPlatformRecords.java) | `PlatformRecordsPort` backed by Temporal visibility. Lists runs of every card-issuing workflow for the tenant and returns each `CardId` with its `CardStatus`. Checks the tenant ID's format before building the query. Any failure is `Technical PLATFORM_RECORDS_UNAVAILABLE` |
 | [application.yml](../worker-app/src/main/resources/application.yml) | Mock base URL, 3-second HTTP timeout, Temporal address and namespace, and the worker registration in [section 5](#registered) |
 
-Environment overrides: `MOCK_BASE_URL`, `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_TASK_QUEUE`.
+Environment overrides: `MOCK_BASE_URL`, `PRINT_CHUNK_PAUSE_MS`, `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_TASK_QUEUE`.
 
 ### 9.10 `api-app`: the REST API
 
 | File | Contents |
 |---|---|
 | [ApiApplication](../api-app/src/main/java/com/occlet/issuance/api/ApiApplication.java) | Spring Boot app. Enables `IssuanceProperties` |
-| [IssuanceProperties](../api-app/src/main/java/com/occlet/issuance/api/IssuanceProperties.java) | Task queue, tenant registry (`bank-a`, `bank-b`), per-tenant settings, webhook secret. `isTenant` and `settingsFor` |
+| [IssuanceProperties](../api-app/src/main/java/com/occlet/issuance/api/IssuanceProperties.java) | Task queue, tenant registry (`bank-a`, `bank-b`), per-tenant settings and physical journey policy, virtual card switch, partner URL, webhook secret |
 | [ApiResponses](../api-app/src/main/java/com/occlet/issuance/api/ApiResponses.java) | Shared checks and replies. `isSafeReference`: 1 to 64 letters, digits, `_` or `-`, and no run of 13 or more digits. `isSafeFreeText`: up to 200 characters with no card-number-like digit run, even with spaces or dots. `error` and `unavailable` (with `Retry-After: 5`) |
 | [ApiErrorHandler](../api-app/src/main/java/com/occlet/issuance/api/ApiErrorHandler.java) | Turns "Temporal unreachable" into `503 ENGINE_UNAVAILABLE` |
 | [WorkflowCalls](../api-app/src/main/java/com/occlet/issuance/api/WorkflowCalls.java) | Runs queries (3-second deadline) and updates (5-second deadline) on virtual threads. Sets the update ID to `{update}-{Idempotency-Key}`, or a random ID without a key. If no worker answers a query, it falls back to the finished workflow's result |
-| [CardRequestController](../api-app/src/main/java/com/occlet/issuance/api/CardRequestController.java) | Create, get, approvals, cancel |
-| [WebhookController](../api-app/src/main/java/com/occlet/issuance/api/WebhookController.java) | Processor webhook. Constant-time secret check, routing by tenant and request ID, signal, immediate reply |
-| [ReissueController](../api-app/src/main/java/com/occlet/issuance/api/ReissueController.java) | Start reissue and read its progress. The key may be at most 60 characters, because `-new` is added for the replacement |
+| [CardRequestController](../api-app/src/main/java/com/occlet/issuance/api/CardRequestController.java) | Create (physical, or virtual when enabled), get, list, approvals, OTP, cancel |
+| [WebhookController](../api-app/src/main/java/com/occlet/issuance/api/WebhookController.java) | Processor and partner webhooks, and ATM capture. Constant-time secret check, routing by tenant and request ID, immediate reply |
+| [ReissueController](../api-app/src/main/java/com/occlet/issuance/api/ReissueController.java) | Reissue: asks the processor what kind of card it is, then starts the physical or (when enabled) virtual workflow |
 | [ReconciliationController](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationController.java) | Start an on-demand run, read its result, trigger the schedule |
 | [ReconciliationSchedules](../api-app/src/main/java/com/occlet/issuance/api/ReconciliationSchedules.java) | When the API is ready, creates `recon-{tenant}` for each tenant if missing: cron `0 2 * * *` (UTC), page size 50, overlap `SKIP`. `trigger` creates it first if it was deleted or Temporal was down at startup |
+| [CardJourneyController](../api-app/src/main/java/com/occlet/issuance/api/CardJourneyController.java) | Cards, replacement, problems and cases, renewals |
+| [JourneyStarter](../api-app/src/main/java/com/occlet/issuance/api/JourneyStarter.java) | Starts a physical workflow with its search attributes. A reused key returns the existing one. |
+| [PartnerClient](../api-app/src/main/java/com/occlet/issuance/api/PartnerClient.java) | The API's own small client for card state and OTP checks. Not a port or adapter, so the dependency rules hold. |
+| [RenewalSchedules](../api-app/src/main/java/com/occlet/issuance/api/RenewalSchedules.java) | Creates `renewal-check-{tenant}`, paused: cron `0 3 * * *` (UTC), overlap `SKIP` |
 | [HelloController](../api-app/src/main/java/com/occlet/issuance/api/HelloController.java) | Milestone 1 sample. Refuses digits in the name |
 | [application.yml](../api-app/src/main/resources/application.yml) | Port, task queue, tenants and their 10-second confirmation timeout, webhook secret, Temporal address |
 
-Environment overrides: `API_PORT`, `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_TASK_QUEUE`, `CONFIRMATION_TIMEOUT_SECONDS`, `WEBHOOK_SECRET`.
+Environment overrides: `API_PORT`, `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_TASK_QUEUE`, `CONFIRMATION_TIMEOUT_SECONDS`, `WEBHOOK_SECRET`, `MOCK_BASE_URL`, `VIRTUAL_CARDS_ENABLED`, and the physical waits in the [user guide](USER_GUIDE.md#8-settings).
 
-**Every endpoint and its replies.** All except `/v1/hello` and the webhook need `X-Tenant-Id`.
+**Every endpoint and its replies.** All except `/v1/hello` and the webhooks need `X-Tenant-Id`. Request bodies of the physical endpoints are in [frontend-context.md](frontend-context.md).
 
 | Endpoint | Success | Errors |
 |---|---|---|
 | `POST /v1/hello` | `200` greeting, or `202 IN_PROGRESS` after 10 seconds | `400 INVALID_REQUEST` |
-| `POST /v1/card-requests` (`Idempotency-Key` required) | `201 REQUESTED`. A repeated key returns the existing request's progress | `400 UNKNOWN_TENANT`, `400 INVALID_REQUEST`, `400 UNSUPPORTED_CARD_TYPE` |
+| `POST /v1/card-requests` (`Idempotency-Key` required) | `201 REQUESTED`. A repeated key returns the existing request's progress | `400 UNKNOWN_TENANT`, `400 INVALID_REQUEST`, `400 UNSUPPORTED_CARD_TYPE`, `400 CONSENT_REQUIRED` |
+| `GET /v1/card-requests` | `200` `{items, retentionHours}` | `400 INVALID_REQUEST`, `503 ENGINE_UNAVAILABLE` |
 | `GET /v1/card-requests/{id}` | `200` progress | `404 NOT_FOUND` (also for another tenant's request), `500 WORKFLOW_FAILED`, `503 PROGRESS_UNAVAILABLE` |
-| `POST /v1/card-requests/{id}/approvals` | `200` `{kind, action}` | `400 INVALID_REQUEST`, `404`, `409` with the validator's code, `409 ALREADY_FINISHED`, `503 WORKER_UNAVAILABLE` or `ENGINE_UNAVAILABLE` |
+| `POST /v1/card-requests/{id}/approvals` | `200` `{kind, action}` | `400 INVALID_REQUEST`, `403 ROLE_NOT_ALLOWED`, `404`, `409` with the validator's code, `409 ALREADY_FINISHED`, `503 WORKER_UNAVAILABLE` or `ENGINE_UNAVAILABLE` |
 | `POST /v1/card-requests/{id}/cancel` | `200` `{accepted: true}` | Same as approvals, including `409 CANNOT_CANCEL` |
+| `POST /v1/card-requests/{id}/otp` | `200` `{verified, attemptsLeft, locked}` | `400`, `404`, `409 NO_OTP_PENDING` or `NO_OTP_SENT`, `503` |
+| `GET /v1/cases/{id}`, `POST .../approvals`, `POST .../otp` | As for card requests | As for card requests |
+| `GET /v1/cards/{cardId}`, `GET /v1/cards?customerRef=` | `200` card state | `400 UNSUPPORTED_CARD_TYPE` (virtual), `404`, `503 PARTNER_UNAVAILABLE` |
+| `POST /v1/cards/{cardId}/replacement`, `/problems` (`Idempotency-Key` required) | `201`. A repeated key returns progress | `400`, `404 CARD_NOT_FOUND`, `503` |
+| `POST /v1/renewals/check` (`Idempotency-Key` required) | `201 RUNNING`, or `200 ALREADY_STARTED` | `400` |
+| `GET /v1/renewals/{runId}` | `200` progress | Same as card progress |
+| `POST /v1/renewals/schedule/trigger` | `202 TRIGGERED` | `400`, `503 SCHEDULE_UNAVAILABLE` |
+| `POST /v1/webhooks/partner` (`X-Webhook-Secret`) | `202 ACCEPTED` or `IGNORED` | `401`, `400 INVALID_EVENT` |
 | `POST /v1/webhooks/processor` (`X-Webhook-Secret`) | `202 ACCEPTED`, or `202 IGNORED` when no workflow is running | `401 INVALID_SIGNATURE`, `400 INVALID_EVENT` |
-| `POST /v1/cards/{cardId}/reissue` (`Idempotency-Key` required) | `201` with `newCardRequestId`. A repeated key returns progress | `400 UNKNOWN_TENANT`, `400 INVALID_REQUEST` |
+| The same, type `ATM_CAPTURED` | `202 CASE_OPENED` or `DUPLICATE` | `401`, `400 INVALID_EVENT`, `503` |
+| `POST /v1/cards/{cardId}/reissue` (`Idempotency-Key` required) | `201`. A repeated key returns progress | `400 UNKNOWN_TENANT`, `400 INVALID_REQUEST`, `400 CONSENT_REQUIRED`, `400 UNSUPPORTED_CARD_TYPE`, `404 CARD_NOT_FOUND` |
 | `GET /v1/reissues/{id}` | `200` progress | Same as card progress |
 | `POST /v1/reconciliations` (`Idempotency-Key` required) | `201 RUNNING`, or `200 ALREADY_STARTED` for a reused key | `400 UNKNOWN_TENANT`, `400 INVALID_REQUEST` (page size must be 1 to 500) |
 | `GET /v1/reconciliations/{key}` | `200` with `COMPLETED` and the report, `RUNNING`, or `FAILED` | `404 NOT_FOUND`, `503 RESULT_UNAVAILABLE` |
@@ -645,11 +754,14 @@ The mocks listen on `127.0.0.1` only, because their admin API has no authenticat
 | [CallbackSender](../mock-services/src/main/java/com/occlet/issuance/mock/CallbackSender.java) | Sends `CARD_CREATED` to the API webhook with the shared secret. `NORMAL` after 200 ms, `DELAY` after `delayMs`, `DUPLICATE` twice 300 ms apart with the same event ID, `NEVER` not at all. Retries connection errors and 5xx up to 6 attempts, waiting 1, 2, 4, 8 and 16 seconds. Doesn't retry 4xx |
 | [MockAdminController](../mock-services/src/main/java/com/occlet/issuance/mock/MockAdminController.java) | `PUT /mock-admin/failures/{tenant}/{mock}/{operation}`, `PUT /mock-admin/callbacks/{tenant}`, `POST /mock-admin/cards/{tenant}/orphan` (an active card the platform never issued), `GET /mock-admin/cards/{tenant}`, `GET /mock-admin/counters/{tenant}`, `POST /mock-admin/reset` |
 | [MockException](../mock-services/src/main/java/com/occlet/issuance/mock/MockException.java), [MockErrorHandler](../mock-services/src/main/java/com/occlet/issuance/mock/MockErrorHandler.java) | An HTTP status and code, returned as `{"code": ...}` |
+| [PartnerMockController](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerMockController.java) | Core banking, screening, credit, bureau, courier, OTP and physical card endpoints |
+| [PartnerStore](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerStore.java) | Their state, and which partner event can happen next |
+| [PartnerEvents](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerEvents.java) | Sends partner events, from a button or automatically |
 | [application.yml](../mock-services/src/main/resources/application.yml) | Loopback address, port 8091, drop-response delay, callback URL, secret and default delay |
 
-Failure rule paths use the mock name `kyc`, `processor` or `notification`, and these operation names: `check`, `createCard`, `listCards`, `cancelCard`, `setLimits`, `resetLimits`, `activateCard`, `deactivateCard`, `blockCard`, `linkReplacement`, `send`.
+Failure rule paths use the mock name and an operation. The physical ones are listed on the Simulator page (`MOCKS` in `DemoPage.tsx`). The virtual ones are `kyc`, `processor` and `notification`, with `check`, `createCard`, `listCards`, `cancelCard`, `setLimits`, `resetLimits`, `activateCard`, `deactivateCard`, `blockCard`, `linkReplacement`, `send`.
 
-Environment overrides: `MOCK_PORT`, `MOCK_CALLBACK_URL`, `WEBHOOK_SECRET`.
+Environment overrides: `MOCK_PORT`, `MOCK_CALLBACK_URL`, `MOCK_PARTNER_CALLBACK_URL`, `WEBHOOK_SECRET`, `DEMO_OTP_CODE`.
 
 ### 9.12 `architecture-tests`
 
@@ -662,18 +774,23 @@ Tests only. They depend on every module, so they can check the whole codebase.
 | [CardNumberScannerTest](../architecture-tests/src/test/java/com/occlet/issuance/architecture/CardNumberScannerTest.java) | Finds plain and separated numbers, ignores millisecond timestamps and wrong lengths |
 | [WorkflowHistoryTest](../architecture-tests/src/test/java/com/occlet/issuance/architecture/WorkflowHistoryTest.java) | Runs the hello workflow, scans its history, replays it, and proves the scanner catches a planted number |
 | [VirtualCardHistoryTest](../architecture-tests/src/test/java/com/occlet/issuance/architecture/VirtualCardHistoryTest.java) | Runs happy, saga and timer-then-late-signal card workflows, scans each history, and replays it |
+| [PhysicalJourneyHistoryTest](../architecture-tests/src/test/java/com/occlet/issuance/architecture/PhysicalJourneyHistoryTest.java) | Runs each physical journey, scans and replays it, and replays the recorded histories. [InMemoryPartners](../architecture-tests/src/test/java/com/occlet/issuance/architecture/InMemoryPartners.java) plays the partners. |
+| [RegistrationGuardTest](../architecture-tests/src/test/java/com/occlet/issuance/architecture/RegistrationGuardTest.java) | Everything that must be registered is |
+| [MessageCompatibilityTest](../architecture-tests/src/test/java/com/occlet/issuance/architecture/MessageCompatibilityTest.java) | Older and newer messages can be read |
 
 ### 9.13 Scripts in `infra/scripts`
 
 | Script | What it does |
 |---|---|
 | [build.cmd](../infra/scripts/build.cmd) | Sets `JAVA_HOME` from `.tools\jdk`, runs `mvn -B clean verify` with `.tools\maven` |
-| [start-temporal.cmd](../infra/scripts/start-temporal.cmd) | Starts the dev server on 7233 with the UI on 8233, the SQLite file, and the 5 search attributes |
+| [start-temporal.cmd](../infra/scripts/start-temporal.cmd) | Starts the dev server on 7233 with the UI on 8233, the SQLite file, and the 8 search attributes |
+| [register-search-attributes.cmd](../infra/scripts/register-search-attributes.cmd) | Registers the search attributes on a running server. Needed when the database is older than they are. Safe to repeat. |
 | [start-mocks.cmd](../infra/scripts/start-mocks.cmd), [start-worker.cmd](../infra/scripts/start-worker.cmd), [start-api.cmd](../infra/scripts/start-api.cmd) | Run each `*-exec.jar` with the JDK in `.tools` |
 | [start-all.cmd](../infra/scripts/start-all.cmd) | Refuses if ports 7233, 8080 or 8091 are busy or a jar is missing. Opens each service in its own titled window, waits for Temporal before starting the rest, then waits for the mocks and API |
 | [stop-all.cmd](../infra/scripts/stop-all.cmd), [stop-all.ps1](../infra/scripts/stop-all.ps1) | Finds this project's four services by command line, stops them in the order API, worker, mocks, Temporal, closes their windows, and waits for the ports to free. `-DryRun` only lists them. Leaves the scenario runner's services alone |
 | [restart-all.cmd](../infra/scripts/restart-all.cmd) | Stop, build with tests, start. Stops if the build fails |
 | [run-scenarios.cmd](../infra/scripts/run-scenarios.cmd), [run-scenarios.ps1](../infra/scripts/run-scenarios.ps1) | Starts its own Temporal, mocks, worker and API on 17233, 18091 and 18080 with a fresh database and a 5-second confirmation timeout, runs 32 checks (tc01 to tc31), prints PASS or FAIL, keeps logs in `target\scenarios`, and stops only what it started |
+| [scenarios-physical.ps1](../infra/scripts/scenarios-physical.ps1) | The physical scenarios, loaded by `run-scenarios.ps1` |
 | [env.ps1](../infra/scripts/env.ps1) | Dot-source it to put the `.tools` JDK, Maven and Temporal CLI on `PATH` in the current PowerShell |
 
 ### 9.14 Postman
@@ -695,7 +812,7 @@ Temporal doesn't store a workflow's variables. After a restart, it rebuilds them
 
 These rules are enforced in two places. `ArchitectureTest` rejects banned calls and types in `workflows` and `engine-core`. The history tests in `architecture-tests` replay recorded runs, including a timer-then-late-signal run, with `WorkflowReplayer`.
 
-Names are part of the contract with running workflows. Renaming a workflow, signal, update, query, activity or step, or reordering steps, breaks runs already in flight. Such changes will need Temporal versioning (see [section 13](#13-future-implementation)).
+Names are part of the contract with running workflows. Renaming a workflow, signal, update, query, activity or step, or reordering steps, breaks runs already in flight. The rule for such changes is amendment A21: `Workflow.getVersion`, plus a recorded history.
 
 ## 11. Edge cases and how they are handled
 
@@ -728,53 +845,63 @@ Names are part of the contract with running workflows. Renaming a workflow, sign
 | Resuming after the last page | The empty final read isn't counted as a page | `resumeAfterTheLastPageDoesNotCountAnExtraPage` |
 | A query when the workflow failed | `500 WORKFLOW_FAILED` instead of a misleading `503` | `WorkflowCalls.finishedResult` |
 | A transient error while reading a reconciliation result | `503 RESULT_UNAVAILABLE`, so the caller asks again. Only a real workflow failure reports `FAILED`. | `ReconciliationController.get`, tc26 |
+| **Physical journeys** | | |
+| A bureau or courier event arrives early, twice, or for an earlier order | Kept, ignored, ignored | `earlyAndDuplicateEventsAreHandledOnce` |
+| A cancel after the order went to the bureau | `409 CANNOT_CANCEL`, and the UI offers closing the card | tp03 |
+| A rejection without a reason, the wrong role, or the raiser approving | `409` before entering history | tp03, tp04, tp05 |
+| A client pretends an OTP was verified | `403 ROLE_NOT_ALLOWED` | `onlyTheApiSpeaksAsSystem` |
+| Faulty card, rejected order, silent partner | Remade up to the limit, then an operator decides | `failedQualityChecksAreRemade...` |
+| Delivery fails twice, or the card is returned | Held, destroyed, undone | tp06 |
+| A problem is reported for a card still in production or in transit | The case signals the journey, which undoes itself | tp14 |
+| The journey has already finished when signalled | Ignored | `closeRequestClosesTheCard` |
+| A card is replaced twice, or a blocked card unlocked | The processor refuses with `INVALID_CARD_STATE` | `ProcessorStoreTest` |
+| The same renewal check runs twice | Each card is renewed once | tp08 |
+| The old card expires during its renewal | Expired by its own timer, and the renewal goes on | `oldCardExpiringFirst...` |
+| An ATM event is delivered twice | The case ID comes from the event ID, so one case | `atmCaseIdsAreStable...` |
+| The worker stops while preparing print data | Resumes at the next chunk | tp09 |
+| A message has a field the other process doesn't know | Ignored | `MessageCompatibilityTest` |
+| **Both** | | |
 | Card IDs containing URL characters | Encoded before going into a URL path | `HttpCardProcessorAdapter.segment` |
 
 **Known limitations:**
 
-- Reissuing the same card twice with different keys issues two replacements, and the second link overwrites the first. Preventing that needs a lookup of the old card's current state, which belongs to the card service the real platform will own.
+- Virtual cards only: reissuing the same card twice with different keys issues two replacements, and the second link overwrites the first. Preventing that needs a lookup of the old card's current state, which belongs to the card service the real platform will own.
 - After the 24-hour retention, a closed request's key can be reused and its card drops out of the platform's records ([section 4.1](#41-temporals-sqlite-file-toolstemporal-devdb)).
 
 ## 12. Tests
 
 | Layer | Where | Count |
 |---|---|---|
-| Workflow unit tests (time-skipping test server) | `workflows/src/test`: `VirtualCardWorkflowTest` (21), `ReissueWorkflowTest` (4), with `FakeCardActivities` | 25 |
-| Activity and heartbeat tests | `activities/src/test`: `CardActivitiesImplTest` (6), `ReconciliationActivitiesImplTest` (6, using `TestActivityEnvironment`) | 12 |
+| Workflow unit tests (time-skipping test server) | `workflows/src/test`: `VirtualCardWorkflowTest` (21), `ReissueWorkflowTest` (4), `PhysicalCardWorkflowTest` (25), `CardRecoveryWorkflowTest` (11), `CardChangeWorkflowsTest` (11) | 72 |
+| Activity and heartbeat tests | `activities/src/test`: `CardActivitiesImplTest` (6), `ReconciliationActivitiesImplTest` (6, using `TestActivityEnvironment`), `PhysicalCardActivitiesImplTest` (5) | 17 |
 | HTTP adapter tests against a local HTTP server | `adapters-http/src/test`: `JsonHttpClientTest` | 5 |
-| Mock tests | `mock-services/src/test`: `MockGateTest` | 8 |
-| Architecture, card-number scan and replay | `architecture-tests/src/test` | 19 |
-| Live scenarios against real services | `infra/scripts/run-scenarios.cmd` | 32 checks |
-| Postman collection | `postman/card-issuance.postman_collection.json` | 108 requests |
+| Mock tests | `mock-services/src/test`: `MockGateTest` (8), `ProcessorStoreTest` (10) | 18 |
+| API input rules | `api-app/src/test`: `CardRequestRulesTest` | 5 |
+| Architecture, card-number scan, replay, registration and message guards | `architecture-tests/src/test` | 35 |
+| Live scenarios against real services | `infra/scripts/run-scenarios.cmd` | 46 checks (32 virtual, 14 physical) |
+| Postman collection | `postman/card-issuance.postman_collection.json` | 108 requests (virtual; needs `VIRTUAL_CARDS_ENABLED=true`) |
+| UI unit and browser tests | `Temporal-UI`: `npm test`, `npm run test:e2e` | 37 and 26 |
 
-`build.cmd` runs the 69 unit tests. The scenario runner and Postman need the built jars and real services.
+`build.cmd` runs the 152 unit tests. The scenario runner and Postman need the built jars and real services.
 
 ## 13. Future implementation
 
 This is what remains, in milestone order. The later milestones come from the original design's section 17 with the amendments applied.
 
-### Milestone 4: physical cards
-
-- `PhysicalCardWorkflow`: personalization, submission to the card bureau, production, shipping, delivery, then activation. Uses the reserved statuses `PERSONALIZED`, `IN_PRODUCTION`, `SHIPPED` and `DELIVERED`.
-- Set the point of no return **before** calling `submitToBureau`, because a timed-out call may still have placed the order (A2).
-- Add `DELIVERED`, and block the card if the activation window expires (A6).
-- A heartbeating personalization activity, the original design's heartbeat example.
-- Physical card reissue, including a new plastic.
-
 ### Milestone 5: agentic cards
 
+- Virtual cards return: set `VIRTUAL_CARDS_ENABLED=true`, then give them a `Fulfilment` of their own beside `PhysicalFulfilment`.
 - `AgenticCardWorkflow`: create the card inactive using an `activationHold` option on the virtual flow, publish the spending mandate, then activate (A1).
 
 ### Milestone 6: tenant configuration
 
-- Move products, the spend limit cap and other rules from code (`CardActivitiesImpl`) into per-tenant configuration passed as workflow input.
+- Move products, the spend limit cap and other rules from code (`CardActivitiesImpl`, `PhysicalCardActivitiesImpl`) into per-tenant configuration passed as workflow input.
 
 ### Milestone 7: complete API and UI
 
-- Listing and search endpoints, and an OpenAPI specification.
+- Paging and search on the list endpoint (its first version came with Milestone 4), and an OpenAPI specification.
 - A durable, API-owned idempotency table holding keys and request hashes, so keys outlive Temporal retention (A4).
 - Retry attempt counts in the progress view.
-- A React operations UI for requests, parked reviews, reissue and reconciliation.
 
 ### Milestone 8: multi-tenant isolation
 
@@ -792,9 +919,102 @@ These aren't in the design milestones but are needed before real use:
 
 - **Temporal cluster:** a managed or self-hosted cluster with PostgreSQL or Cassandra instead of the dev server and SQLite, TLS, namespaces per environment, and a retention period that suits audit needs.
 - **Payload encryption:** a data converter codec that encrypts workflow payloads, with the scanner checking payloads before encryption (A11).
-- **Workflow versioning:** `Workflow.getVersion` or worker deployment versioning, so changes don't break runs in flight.
+- **Workflow versioning:** the rule is in amendment A21. Worker deployment versioning is the alternative once there are several deployments.
 - **Security:** authentication and authorization on the API, signed webhooks (HMAC with a timestamp) instead of a shared secret, secrets from a vault, and no mock admin outside development.
 - **Real adapters:** KYC, processor and notification partners behind the same ports, with contract tests.
 - **Observability:** metrics, tracing and alerts on parked requests, failed compensations and reconciliation discrepancies.
 - **Deployment:** container images, scaling for API and worker, and graceful worker shutdown.
 - **Cross-platform scripts:** shell versions of the Windows scripts.
+
+## 14. Physical cards (Milestone 4)
+
+Flow diagrams of every journey are in [APPLICATION_FLOW.md](APPLICATION_FLOW.md), and how to use it all is in [USER_GUIDE.md](USER_GUIDE.md). The business rules are in [PHYSICAL_CARD_SPEC.md](PHYSICAL_CARD_SPEC.md). Where each of its steps lives is in the traceability tables of [PHYSICAL_CARD_PLAN.md](PHYSICAL_CARD_PLAN.md).
+
+### 14.1 Workflows
+
+| Workflow | Workflow ID | Started by |
+|---|---|---|
+| `PhysicalCardWorkflow` (1 to 47) | `card-{tenant}-{requestId}` | `POST /v1/card-requests` |
+| `CardRecoveryWorkflow` (C1 to C12) | `case-{tenant}-{caseId}` | `POST /v1/cards/{id}/problems`, an ATM capture webhook, or a replacement for a card no longer held |
+| `CardReplacementWorkflow` (P1 to P14) | `card-{tenant}-{requestId}` | `POST /v1/cards/{id}/replacement`, or a case |
+| `PhysicalReissueWorkflow` (I1 to I15) | `card-{tenant}-{requestId}` | `POST /v1/cards/{id}/reissue`, or a case |
+| `CardRenewalWorkflow` (N1 to N14) | `card-{tenant}-rn-{cardId}-{yyMM}` | The renewal check |
+| `RenewalSweepWorkflow` (N1) | `renewal-sweep-{tenant}-{runId}` | `POST /v1/renewals/check`, or the paused schedule |
+
+```mermaid
+flowchart LR
+    UI -->|start, decide, OTP| API
+    API -->|start, update, query| W[Journey workflow]
+    W -->|activities| M[Mock partners]
+    UI -->|demo button| M
+    M -->|webhook| API
+    API -->|partnerEvent signal| W
+    R[Recovery case] -->|cardSuperseded signal| W
+    R -->|child, abandoned on close| N[Reissue or replacement]
+    S[Renewal check] -->|children, abandoned on close| RN[Renewals]
+```
+
+### 14.2 How the code is shared
+
+| Class (in `workflows`) | Holds |
+|---|---|
+| `PhysicalJourney` | The calls every journey takes: `progress`, `review`, `cancel`, `partnerEvent`, `cardSuperseded` |
+| `JourneySupport` | Step runner, event inbox, decision gate (ask or automatic), OTP loop, supersede, endings |
+| `JourneyPlans` | The planned steps of each journey, with specification IDs |
+| `PhysicalFulfilment` (implements `Fulfilment`) | Production and delivery: remake, resend, redispatch, hold and destroy |
+| `ActivationStage` | Activation window and reminders, OTP, PIN, controls, non-activation |
+| `CardChangeSupport` | What replacement, reissue and renewal have in common |
+
+A shared stage runs inside the journey that calls it, so a request has one history and one progress list. `StepRunner` has two modes: the virtual flow behaves exactly as before, so its histories still replay, and `StepRunner.forJourney` adds the request status, spec IDs, roles and reason codes.
+
+### 14.3 Decisions
+
+Every pause is a `ReviewKind` that names who acts (operator, customer, or the API after an OTP check) and what they may do. The `review` update's validator refuses a wrong action, a wrong role, a rejection without a reason, and an approval by the person who raised the request, before anything enters history.
+
+| Mode | Behaviour |
+|---|---|
+| `ASK` (default) | Parks at every decision |
+| `AUTOMATIC` | Clean results pass. Exceptions park, and so does the final decision of a staff-assisted request or one that had an exception. Clear KYC and credit refusals reject by themselves. |
+
+### 14.4 Temporal features and where to see them
+
+| Feature | Where |
+|---|---|
+| Heartbeat and resume | `preparePrintData` (step 27), scenario tp09 |
+| Timers raced against people | Activation window and reminders, offers, controls, credit consent (`ActivationStage`) |
+| Two timers at once | The old card's expiry races activation in `CardRenewalWorkflowImpl.raceOldCardExpiry` |
+| Signals kept until wanted, duplicates ignored | `JourneySupport.partnerEvent` and `awaitEvent`. Each order has its own reference, so an event for an earlier order isn't mistaken for this one. |
+| Signal from one workflow to another | `CardRecoveryWorkflowImpl.supersedeRunningJourney` |
+| Children that outlive their parent | Parent close policy `ABANDON`, fixed child IDs, duplicates refused |
+| Continue as new | `RenewalSweepWorkflowImpl`, after each page of 25 cards |
+| Paused schedule | `RenewalSchedules` |
+| Saga in reverse order | Release card, reverse fee, close card account, release application. Each is registered before its call (A3). |
+| Point of no return | Set before `submitToBureau` (A2) |
+| Durable demo pace | `StepRunner.pace`, from workflow input |
+
+### 14.5 Partners
+
+| Port | Mock endpoints | Steered by |
+|---|---|---|
+| `CoreBankingPort` | `/core-banking/*` | `frozen`, `dormant` or `closed` in the account; `ineligible`; `unverified` address |
+| `KycPort` | `/kyc/checks` | `review` or `reject` in the customer |
+| `ScreeningPort` | `/screening/*` | `match`; `recentchange` or `fraud` |
+| `CreditPort` | `/credit/assessments` | The income band |
+| `BureauPort`, `CourierPort` | `/bureau/*`, `/courier/*` | Demo buttons, or automatic events |
+| `OtpPort` | `/otp/*` | Fixed code `246810`, 3 attempts |
+| `CardLifecyclePort` | `/processor/*` | A state machine that refuses invalid moves |
+
+### 14.6 What stays out of history
+
+Card numbers (the mock keeps them), PINs (never leave the browser), OTP codes (the API checks them), names and addresses (references only). `PhysicalJourneyHistoryTest` scans every journey's history.
+
+### 14.7 Guards
+
+| Test | Fails when |
+|---|---|
+| `RegistrationGuardTest` | A workflow or activity isn't registered, a search attribute isn't in every script that registers it, or reconciliation misses a card-issuing workflow |
+| `PhysicalJourneyHistoryTest` | A history holds a card number, or a recorded history in `src/test/resources/histories` no longer replays |
+| `MessageCompatibilityTest` | A message with missing or extra fields can't be read |
+| UI `logic.test.ts` | The UI lacks a review kind, action, status, rejection reason or specification step |
+
+Regenerate recorded histories with `mvn -pl architecture-tests test -Dhistories.export=true`, and only for a change that is versioned (A21).

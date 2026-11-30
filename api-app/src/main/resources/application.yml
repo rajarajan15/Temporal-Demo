@@ -4,11 +4,37 @@ server:
 # Tenant registry. Settings here are passed into workflows as input.
 issuance:
   task-queue: ${TEMPORAL_TASK_QUEUE:issuance-dev}
+  # Virtual issuance is off for the physical card demo (conflict K12). The scenario runner turns it on
+  # so the virtual scenarios keep guarding the shared engine.
+  card-types:
+    virtual-enabled: ${VIRTUAL_CARDS_ENABLED:false}
+  # Temporary reads: current card state (A17) and OTP checks (A18).
+  partners:
+    base-url: ${MOCK_BASE_URL:http://127.0.0.1:8091}
   tenants:
     "[bank-a]":
       confirmation-timeout-seconds: ${CONFIRMATION_TIMEOUT_SECONDS:10}
+      # Physical journey policy. Waits of days in real life are seconds here.
+      physical: &physical
+        default-decision-mode: ASK
+        customer-response-seconds: ${CUSTOMER_RESPONSE_SECONDS:600}
+        partner-wait-seconds: ${PARTNER_WAIT_SECONDS:1800}
+        activation-window-seconds: ${ACTIVATION_WINDOW_SECONDS:600}
+        reminder-seconds: ${REMINDER_SECONDS:120}
+        otp-consent-window-seconds: ${OTP_CONSENT_WINDOW_SECONDS:180}
+        controls-window-seconds: ${CONTROLS_WINDOW_SECONDS:300}
+        first-use-wait-seconds: ${FIRST_USE_WAIT_SECONDS:120}
+        holding-period-seconds: ${HOLDING_PERIOD_SECONDS:30}
+        max-delivery-attempts: 2
+        max-remakes: 2
+        max-otp-attempts: 3
+        renewal-lead-seconds: 2592000
+        pin-carry-over: true
+        issue-fee-minor: 49900
+        replacement-fee-minor: 19900
     "[bank-b]":
       confirmation-timeout-seconds: ${CONFIRMATION_TIMEOUT_SECONDS:10}
+      physical: *physical
   webhooks:
     # Development-only shared secret. Must match the mock's mock.callbacks.secret.
     secret: ${WEBHOOK_SECRET:dev-webhook-secret}

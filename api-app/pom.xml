@@ -14,6 +14,7 @@
     <dependency><groupId>com.occlet.issuance</groupId><artifactId>engine-core</artifactId></dependency>
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webmvc</artifactId></dependency>
     <dependency><groupId>io.temporal</groupId><artifactId>temporal-spring-boot-starter</artifactId></dependency>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
   </dependencies>
   <build><plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId><configuration><mainClass>com.occlet.issuance.api.ApiApplication</mainClass></configuration></plugin></plugins></build>
 </project>

@@ -5,10 +5,12 @@ public enum StepState {
     RUNNING,
     /** Waiting for a signal or a timer. */
     WAITING,
-    /** Waiting for an operator decision. */
+    /** Waiting for an operator or customer decision. */
     PARKED,
     DONE,
     FAILED,
     COMPENSATING,
-    COMPENSATED
+    COMPENSATED,
+    /** Not applicable to this request, for example credit assessment on a debit card. */
+    SKIPPED
 }

@@ -20,6 +20,7 @@ for %%j in (mock-services worker-app api-app) do (
 echo Starting Temporal ...
 start "Card Issuance - Temporal" cmd /k "%~dp0start-temporal.cmd"
 call :wait_for_port 7233 60 Temporal || exit /b 1
+call "%~dp0register-search-attributes.cmd" || exit /b 1
 
 echo Starting mocks, worker and API ...
 start "Card Issuance - Mocks" cmd /k "%~dp0start-mocks.cmd"

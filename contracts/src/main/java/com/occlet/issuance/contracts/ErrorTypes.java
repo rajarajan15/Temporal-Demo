@@ -26,6 +26,28 @@ public final class ErrorTypes {
     public static final String ACTION_NOT_ALLOWED = "ACTION_NOT_ALLOWED";
     public static final String CANNOT_CANCEL = "CANNOT_CANCEL";
     public static final String ALREADY_FINISHED = "ALREADY_FINISHED";
+    // Physical journeys
+    public static final String UNSUPPORTED_CARD_TYPE = "UNSUPPORTED_CARD_TYPE";
+    public static final String ROLE_NOT_ALLOWED = "ROLE_NOT_ALLOWED";
+    public static final String REASON_REQUIRED = "REASON_REQUIRED";
+    public static final String SELF_APPROVAL_NOT_ALLOWED = "SELF_APPROVAL_NOT_ALLOWED";
+    public static final String LIMIT_REQUIRED = "LIMIT_REQUIRED";
+    public static final String INFO_NOT_PROVIDED = "INFO_NOT_PROVIDED";
+    public static final String OFFER_DECLINED = "OFFER_DECLINED";
+    public static final String OFFER_NOT_ANSWERED = "OFFER_NOT_ANSWERED";
+    public static final String PARTNER_TIMEOUT = "PARTNER_TIMEOUT";
+    public static final String BUREAU_REJECTED = "BUREAU_REJECTED";
+    public static final String PRODUCTION_FAILED = "PRODUCTION_FAILED";
+    public static final String DELIVERY_FAILED = "DELIVERY_FAILED";
+    public static final String OTP_LOCKED = "OTP_LOCKED";
+    public static final String NOT_ACTIVATED = "NOT_ACTIVATED";
+    public static final String NOT_ACTIVATED_NO_CONSENT = "NOT_ACTIVATED_NO_CONSENT";
+    public static final String SUPERSEDED_BY_RECOVERY = "SUPERSEDED_BY_RECOVERY";
+    public static final String INVALID_CARD_STATE = "INVALID_CARD_STATE";
+    public static final String CARD_NOT_FOUND = "CARD_NOT_FOUND";
+    public static final String MOVED_TO_RECOVERY = "MOVED_TO_RECOVERY";
+    public static final String RENEWAL_DECLINED = "RENEWAL_DECLINED";
+    public static final String MISSING_ITEMS = "MISSING_ITEMS";
 
     private ErrorTypes() {}
 }

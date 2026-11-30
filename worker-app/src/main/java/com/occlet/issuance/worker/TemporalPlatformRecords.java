@@ -30,7 +30,9 @@ class TemporalPlatformRecords implements PlatformRecordsPort {
         if (tenantId == null || !TENANT.matcher(tenantId).matches()) {
             throw new PortException.Business("INVALID_TENANT");
         }
-        String query = "TenantId = '" + tenantId + "' AND WorkflowType = '" + WorkflowTypes.VIRTUAL_CARD + "'";
+        // Every workflow type that issues a card (guard test: WorkflowTypes.CARD_ISSUING).
+        String types = String.join("', '", WorkflowTypes.CARD_ISSUING);
+        String query = "TenantId = '" + tenantId + "' AND WorkflowType IN ('" + types + "')";
         Map<String, String> statuses = new HashMap<>();
         try (Stream<WorkflowExecutionMetadata> executions = client.listExecutions(query)) {
             executions.forEach(execution -> {

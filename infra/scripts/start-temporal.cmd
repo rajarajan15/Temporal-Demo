@@ -5,4 +5,7 @@ cd /d "%~dp0..\.."
   --search-attribute CardId=Keyword ^
   --search-attribute CardType=Keyword ^
   --search-attribute CardStatus=Keyword ^
-  --search-attribute RequestId=Keyword
+  --search-attribute RequestId=Keyword ^
+  --search-attribute Journey=Keyword ^
+  --search-attribute PendingActor=Keyword ^
+  --search-attribute CustomerRef=Keyword

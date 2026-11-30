@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -26,7 +27,8 @@ import java.util.TreeMap;
 public class ReconciliationActivitiesImpl implements ReconciliationActivities {
     static final int MAX_LISTED_DISCREPANCIES = 50;
     private static final String PROCESSOR_ACTIVE = "ACTIVE";
-    private static final String PROCESSOR_BLOCKED = "BLOCKED";
+    /** States a card reaches after issuance through later journeys (recovery, replacement, renewal). */
+    static final Set<String> AFTER_ISSUANCE = Set.of("BLOCKED", "TEMP_LOCKED", "REPLACED", "EXPIRED", "CLOSED");
     private static final String PLATFORM_ACTIVE = "ACTIVE";
 
     private final CardProcessorPort processor;
@@ -92,18 +94,21 @@ public class ReconciliationActivitiesImpl implements ReconciliationActivities {
 
     /**
      * A mismatch is a card usable at the processor that the platform did not activate, or a card the
-     * platform activated that the processor no longer has usable. BLOCKED is a lifecycle action after
-     * issuance (lost, stolen, reissued), so it is not a mismatch with an ACTIVE issuance record.
+     * platform activated that the processor no longer has in any state a card reaches after issuance.
+     *
+     * <p>The processor owns card state after issuance (amendment A17): a card can be temporarily
+     * locked, hotlisted (BLOCKED), replaced, expired or closed by a later journey while its issuance
+     * record still says ACTIVE. Those are lifecycle changes, not mismatches.
      */
-    private static void compare(CardPage.ProcessorCard card, boolean onPlatform, String platformStatus, List<Discrepancy> found) {
+    static void compare(CardPage.ProcessorCard card, boolean onPlatform, String platformStatus, List<Discrepancy> found) {
         if (!onPlatform) {
             found.add(new Discrepancy(card.cardId(), Discrepancy.UNKNOWN_TO_PLATFORM, card.status(), null));
             return;
         }
         boolean activeAtProcessor = PROCESSOR_ACTIVE.equals(card.status());
         boolean activeOnPlatform = PLATFORM_ACTIVE.equals(platformStatus);
-        boolean blockedAfterIssuance = activeOnPlatform && PROCESSOR_BLOCKED.equals(card.status());
-        if (activeAtProcessor != activeOnPlatform && !blockedAfterIssuance) {
+        boolean laterLifecycle = activeOnPlatform && AFTER_ISSUANCE.contains(card.status());
+        if (activeAtProcessor != activeOnPlatform && !laterLifecycle) {
             found.add(new Discrepancy(card.cardId(), Discrepancy.STATUS_MISMATCH, card.status(), platformStatus));
         }
     }

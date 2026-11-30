@@ -12,6 +12,12 @@ mock:
   drop-response-delay-ms: 4000
   callbacks:
     target-url: ${MOCK_CALLBACK_URL:http://127.0.0.1:8080/v1/webhooks/processor}
+    # Bureau, courier and first-use events for physical journeys.
+    partner-target-url: ${MOCK_PARTNER_CALLBACK_URL:http://127.0.0.1:8080/v1/webhooks/partner}
     # Development-only shared secret. Must match the API's issuance.webhooks.secret.
     secret: ${WEBHOOK_SECRET:dev-webhook-secret}
     default-delay-ms: 200
+  # The demo OTP, shown on screen. It reaches only the API and this mock, never a workflow (A18).
+  otp:
+    code: ${DEMO_OTP_CODE:246810}
+    attempts: 3

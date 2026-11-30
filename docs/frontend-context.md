@@ -1,14 +1,12 @@
 # Backend context for the frontend
 
-Everything a frontend needs from the card issuance backend as it stands after Milestone 3. For how the backend works inside, see [architecture.md](architecture.md). To run it, see the [README](../README.md#run).
+Everything a frontend needs from the card issuance backend as it stands after Milestone 4. For how the backend works inside, see `docs/architecture.md` in the backend repo. To run it, see its `README.md`.
 
 ## 1. What the backend does
 
-Banks (tenants) issue **virtual cards**. Each request runs as a Temporal workflow through these steps: validate, KYC, create card, wait for the processor's confirmation, set limits, activate, and notify. A request can **park for an operator** when KYC needs review, the confirmation is late, or a step keeps failing. Operators approve, reject, retry or cancel it.
+Banks (tenants) issue **physical debit and credit cards**. Each request runs as a Temporal workflow, from the submitted form to the first purchase (47 steps). Cards can then be recovered, replaced, reissued and renewed. A request **parks** whenever the operator or the customer must act, and everything is answered through the API.
 
-Requests can be cancelled until the card is activated. Cards can be **reissued** when lost, stolen, damaged or expired. A **reconciliation** compares the processor's cards with the platform's, nightly or on demand.
-
-Physical and agentic cards aren't built yet. The API refuses them.
+Virtual cards are switched off: `POST /v1/card-requests` answers `400 UNSUPPORTED_CARD_TYPE` unless the API runs with `VIRTUAL_CARDS_ENABLED=true`. Their endpoints and progress shape are unchanged and described where they differ. Agentic cards aren't built.
 
 ## 2. Running the backend for frontend work
 
@@ -40,8 +38,8 @@ infra\scripts\restart-all.cmd
 
   The mocks listen on `127.0.0.1` only.
 - **There's no login.** Every call except `/v1/hello` and the webhook must send `X-Tenant-Id`, either `bank-a` or `bank-b`. Treat the tenant as a selector in the UI for now.
-- **There are no list endpoints.** You can only fetch one request by its key, so the UI must remember the keys it created, in local state or browser storage. There's no API for "all requests" or "all parked requests" yet. Those are planned for Milestone 7.
-- **The client chooses the request ID.** The `Idempotency-Key` header *is* the request ID. Generate one per new request, for example `crypto.randomUUID()`. It may be 1 to 64 characters of letters, digits, `_` and `-`. Sending the same key again returns the existing request instead of creating a second.
+- **There's one list endpoint,** `GET /v1/card-requests`, read from Temporal visibility. It is eventually consistent, so a new request can take a second to appear. It returns references and statuses only.
+- **The client chooses the request ID.** The `Idempotency-Key` header *is* the request ID. Generate one per new request, for example `crypto.randomUUID()`. It may be 1 to 64 characters of letters, digits, `_` and `-` (48 for physical journeys and cases). It must not hold 13 or more digits in a run, which about 2% of random UUIDs do, so draw again until it is safe. Sending the same key again returns the existing request instead of creating a second.
 - **Progress is polled.** There are no websockets or server-sent events. Poll `GET` about once a second until `finished` is `true`.
 - **Closed requests disappear after 24 hours,** because Temporal's retention period then deletes them. A `GET` then returns `404`.
 - **Never show or accept card numbers.** The API refuses references and reasons that contain a long run of digits.
@@ -50,35 +48,78 @@ infra\scripts\restart-all.cmd
 
 Base URL `http://localhost:8080`. Request bodies are JSON with `Content-Type: application/json`. Errors are always `{"code": "SOME_CODE"}`. A `503` also carries `Retry-After: 5`, meaning try again shortly.
 
-### Issue a card
+### Issue a physical card
 
-`POST /v1/card-requests`. Headers: `X-Tenant-Id`, `Idempotency-Key` (required).
+`POST /v1/card-requests`. Headers: `X-Tenant-Id`, `Idempotency-Key` (required, at most 48 characters).
 
 ```json
 {
-  "cardType": "VIRTUAL",
-  "productCode": "VIRTUAL_STANDARD",
-  "customerRef": "customer-1",
-  "accountRef": "account-1",
-  "spendLimitMinor": 50000
+  "cardType": "PHYSICAL", "fundingType": "CREDIT", "productCode": "PHYSICAL_CREDIT_STANDARD",
+  "customerRef": "customer-1", "accountRef": "account-1",
+  "channel": "APP", "raisedBy": null,
+  "nameRef": "name-1", "addressRef": "address-1", "deliveryMethod": "COURIER",
+  "incomeBand": "HIGH", "requestedLimitMinor": 300000, "documentRefs": ["income-1"],
+  "disclosureVersion": "KFS_2026_11", "consentGiven": true, "consentVersion": "CONSENT_2026_11",
+  "decisionMode": "ASK", "demoPaceSeconds": 0
 }
 ```
 
 | Field | Rule |
 |---|---|
-| `cardType` | Only `VIRTUAL` |
-| `productCode` | `VIRTUAL_STANDARD` or `VIRTUAL_PREMIUM`. Others are accepted by the API, but the workflow rejects them with `INVALID_PRODUCT` |
-| `customerRef`, `accountRef` | 1 to 64 letters, digits, `_` or `-` |
-| `spendLimitMinor` | Minor units, so `50000` is 500.00. The workflow rejects values outside 1 to 1,000,000 with `LIMIT_EXCEEDS_POLICY` |
+| `fundingType`, `productCode` | `DEBIT` or `CREDIT`, with `PHYSICAL_DEBIT_STANDARD`, `..._PREMIUM`, `PHYSICAL_CREDIT_STANDARD` or `..._PREMIUM` |
+| `channel`, `raisedBy` | `APP` or `NET_BANKING`; or `BRANCH`, `PHONE` or `STAFF`, which need `raisedBy` (the others must not have it) |
+| `nameRef`, `addressRef` | References, never the values |
+| `deliveryMethod` | `COURIER` (default), `POST` or `BRANCH` |
+| `incomeBand`, `requestedLimitMinor` | Credit only, required: `HIGH`, `MEDIUM`, `LOW` or `NONE`. Above 5,000,000 is rejected by the workflow. |
+| `documentRefs` | At most 5. Credit without one parks with `MORE_INFO`. |
+| `consentGiven` | Must be `true`, otherwise `CONSENT_REQUIRED` |
+| `decisionMode`, `demoPaceSeconds` | `ASK` or `AUTOMATIC`; 0, 1 or 3 |
 
 | Reply | Body |
 |---|---|
-| `201` | `{"requestId": "<key>", "status": "REQUESTED"}` |
-| `200` | Same key sent again: the existing request's progress (see section 5) |
-| `400` | `UNKNOWN_TENANT`, `INVALID_REQUEST`, `UNSUPPORTED_CARD_TYPE` |
-| `503` | `ENGINE_UNAVAILABLE` (Temporal is down) |
+| `201` | `{"requestId": "<key>", "status": "REQUESTED", "journey": "ISSUE"}` |
+| `200` | Same key sent again: the existing request's progress |
+| `400` | `UNKNOWN_TENANT`, `INVALID_REQUEST`, `UNSUPPORTED_CARD_TYPE`, `CONSENT_REQUIRED` |
+| `503` | `ENGINE_UNAVAILABLE` |
 
-Demo customers: a `customerRef` containing `reject` is rejected by KYC, and one containing `review` parks for KYC review.
+Words in references steer the test partners: `review` or `reject` (KYC), `match` (sanctions), `recentchange` (fraud) in the customer; `frozen` or `dormant` in the account.
+
+### List requests and cases
+
+`GET /v1/card-requests?journey=&pendingActor=&customerRef=&open=true`. Every filter is optional. `journey` is `ISSUE`, `REPLACE`, `REISSUE`, `RENEW` or `RECOVERY`; `pendingActor` is `OPERATOR` or `CUSTOMER`. Newest first, at most 200.
+
+```json
+{ "items": [ { "requestId": "...", "journey": "ISSUE", "cardStatus": "CREATED", "pendingActor": "OPERATOR", "customerRef": "customer-1",
+  "cardId": null, "workflowType": "PhysicalCardWorkflow", "running": true, "startedAtMillis": 0, "closedAtMillis": null } ], "retentionHours": 24 }
+```
+
+### Cards
+
+| Call | Purpose |
+|---|---|
+| `GET /v1/cards/{cardId}` | Current state: `status`, `pinState`, `controls`, `expiresAtMillis`, `used`, `replaces`, `replacedBy`, `originRequestId` and references. No card number. Temporary (A17). |
+| `GET /v1/cards?customerRef=` | `{"cards": [...]}` |
+| `POST /v1/cards/{cardId}/problems` | Opens a case. The key is the case ID. Body: `{"reason", "channel", "decisionMode", "demoPaceSeconds"}`. Reasons: `MISPLACED`, `LOST`, `STOLEN`, `FRAUD`, `FORGOT_PIN`, `PIN_ATTEMPTS_EXCEEDED`, `DAMAGED`, `NOT_RECEIVED`, `CLOSE_REQUESTED` |
+| `POST /v1/cards/{cardId}/replacement` | Body: `{"reason": "DAMAGED" or "FAULTY", "stillHeld", "addressRef", "addressChanged", "deliveryMethod", "consentGiven": true, "consentVersion", "raisedBy", "decisionMode", "demoPaceSeconds"}` |
+| `POST /v1/cards/{cardId}/reissue` | Body: `{"reason": "LOST", "STOLEN", "FRAUD", "NOT_RECEIVED" or "DETAILS_CHANGED", "consentGiven": true, ...}` as above |
+
+All three answer `201 {"requestId", "journey", "oldCardId", "status"}`, or `200` with progress for a reused key, `400` (`INVALID_REQUEST`, `CONSENT_REQUIRED`, `UNSUPPORTED_CARD_TYPE`), `404 CARD_NOT_FOUND`, or `503 PARTNER_UNAVAILABLE`. A replacement, reissue or renewal is read at `/v1/card-requests/{id}`, a case at `/v1/cases/{id}`.
+
+### Cases
+
+`GET /v1/cases/{id}`, `POST /v1/cases/{id}/approvals` and `POST /v1/cases/{id}/otp` work like the card request calls. When a case starts a new card, `facts.nextRequestId` and `facts.nextJourney` say where to follow it.
+
+### One-time password
+
+`POST /v1/card-requests/{id}/otp` or `/v1/cases/{id}/otp`, body `{"code": "246810"}`, while `pendingReview.kind` is `OTP_ENTRY`. Replies: `200 {"verified", "attemptsLeft", "locked"}`, `409 NO_OTP_PENDING`, `400`, `503`. **Send the code nowhere else.** A PIN is never sent at all: check it in the browser, discard it, and send the action `PIN_SET`.
+
+### Renewals
+
+| Call | Reply |
+|---|---|
+| `POST /v1/renewals/check` with an `Idempotency-Key`, body `{"decisionMode", "demoPaceSeconds"}` | `201` or `200 {"runId", "status", "scheduleId"}` |
+| `GET /v1/renewals/{runId}` | Progress. `facts.found`, `facts.started`, `facts.alreadyRenewing`, `facts.renewalRequests` |
+| `POST /v1/renewals/schedule/trigger` | `202`, runs the paused schedule once |
 
 ### Read a request's progress
 
@@ -91,28 +132,52 @@ Demo customers: a `customerRef` containing `reject` is rejected by KYC, and one 
 | `503 PROGRESS_UNAVAILABLE` | The worker is down. Keep polling, because the request continues when it returns. |
 | `500 WORKFLOW_FAILED` | A backend defect. Shouldn't happen. |
 
-### Operator decision on a parked request
+### Decide on a parked request
 
 `POST /v1/card-requests/{requestId}/approvals`. Headers: `X-Tenant-Id`, and optionally `Idempotency-Key` (recommended, so a retried click is safe).
 
 ```json
-{ "action": "APPROVE", "reviewer": "ops-1" }
+{ "action": "REJECT", "reviewer": "ops-1", "role": "OPERATOR", "reasonCode": "KYC_INCOMPLETE" }
 ```
 
-Only offer the actions that fit `pendingReview.kind`:
+| Field | Rule |
+|---|---|
+| `action` | One of `pendingReview.allowedActions` |
+| `role` | `OPERATOR` (default) or `CUSTOMER`, matching `pendingReview.actor` |
+| `reviewer` | The operator's name, or the customer reference |
+| `reasonCode` | Required for `REJECT` when `pendingReview.rejectReasons` isn't empty; one of those |
+| `limitMinor` | Required for `OFFER_LOWER_LIMIT`, optional for `APPROVE_LIMIT` |
+| `controls` | For `SAVE`: comma-separated `DOMESTIC_ATM`, `DOMESTIC_POS`, `ONLINE`, `INTERNATIONAL`, `CONTACTLESS` |
 
-| `pendingReview.kind` | Meaning | Actions |
+| `pendingReview.kind` | Actor | Actions |
 |---|---|---|
-| `KYC_REVIEW` | KYC couldn't decide | `APPROVE`, `REJECT` |
-| `CONFIRMATION_TIMEOUT` | The processor didn't confirm in time. A late confirmation clears it automatically. | `APPROVE`, `REJECT` |
-| `RETRIES_EXHAUSTED` | A step kept failing. `pendingReview.step` says which. | `RETRY`, `CANCEL` |
+| `KYC_REVIEW` | Operator | `APPROVE`, `REJECT` |
+| `SANCTIONS_REVIEW` | Operator | `CLEAR`, `REJECT` |
+| `FRAUD_REVIEW`, `FRAUD_HOLD` | Operator | `CLEAR`, `HOLD` (not on a hold), `REJECT` |
+| `CREDIT_DECISION` | Operator | `APPROVE_LIMIT`, `OFFER_LOWER_LIMIT`, `REJECT` |
+| `LIMIT_OFFER` | Customer | `ACCEPT`, `DECLINE` |
+| `FINAL_DECISION` | Operator | `APPROVE`, `REJECT`, `REQUEST_INFO` |
+| `MORE_INFO` | Customer | `PROVIDE_INFO` |
+| `ELIGIBILITY_REVIEW` | Operator | `APPROVE`, `REJECT` |
+| `RETRIES_EXHAUSTED`, `BUREAU_REJECTED`, `PRODUCTION_FAILING`, `OTP_LOCKED` | Operator | `RETRY`, `CANCEL` |
+| `ACTIVATION` | Customer | `START` |
+| `OTP_ENTRY` | API | Use the OTP endpoint |
+| `PIN_ENTRY` | Customer | `PIN_SET` |
+| `CONTROLS` | Customer | `SAVE`, `SKIP` |
+| `CREDIT_OTP_CONSENT` | Customer | `CONSENT`, `DECLINE` |
+| `RENEWAL_OFFER` | Customer | `CONTINUE`, `DECLINE` |
+| `CASE_TRANSACTIONS` | Customer | `ALL_MINE`, `REPORT_UNKNOWN` |
+| `CASE_FOUND` | Customer | `FOUND`, `NOT_FOUND` |
+| `CASE_CAPTURED` | Operator | `RETURN_TO_CUSTOMER`, `DESTROY` |
+| `CASE_NEXT` | Customer | `NOTHING`, and `REPLACEMENT` or `REISSUE` |
+| `CONFIRMATION_TIMEOUT` (virtual) | Operator | `APPROVE`, `REJECT` |
 
 | Reply | Body |
 |---|---|
-| `200` | `{"kind": "KYC_REVIEW", "action": "APPROVE"}` |
-| `400 INVALID_REQUEST` | Missing action, or a bad reviewer or key |
+| `200` | `{"kind": "KYC_REVIEW", "action": "REJECT"}` |
+| `400 INVALID_REQUEST`, `403 ROLE_NOT_ALLOWED` | Bad input, or a client speaking as the API |
 | `404 NOT_FOUND` | No such request |
-| `409` | `NO_REVIEW_PENDING` (nothing to decide, or someone else already decided), `ACTION_NOT_ALLOWED` (wrong action for this kind), `ALREADY_FINISHED` |
+| `409` | `NO_REVIEW_PENDING`, `ACTION_NOT_ALLOWED`, `ROLE_NOT_ALLOWED`, `REASON_REQUIRED`, `LIMIT_REQUIRED`, `SELF_APPROVAL_NOT_ALLOWED`, `ALREADY_FINISHED` |
 | `503` | `WORKER_UNAVAILABLE` or `ENGINE_UNAVAILABLE`. The decision may still be applied later. Retry with the same `Idempotency-Key`. |
 
 ### Cancel a request
@@ -122,10 +187,10 @@ Only offer the actions that fit `pendingReview.kind`:
 | Reply | Body |
 |---|---|
 | `200` | `{"accepted": true}`. The request ends `CANCELLED` shortly after, and any completed steps are undone |
-| `409` | `CANNOT_CANCEL` (card already active, so offer reissue instead), `ALREADY_FINISHED` |
+| `409` | `CANNOT_CANCEL` (physical: the order is with the bureau, so offer closing or blocking the card; virtual: already active), `ALREADY_FINISHED` |
 | others | Same as approvals |
 
-### Reissue a card
+### Reissue a virtual card (only with virtual cards switched on)
 
 `POST /v1/cards/{cardId}/reissue`. Headers: `X-Tenant-Id`, `Idempotency-Key` (required, at most 60 characters).
 
@@ -179,12 +244,26 @@ Report shape:
 
 ### Not for the UI
 
-- `POST /v1/webhooks/processor` is for the processor only.
+- `POST /v1/webhooks/processor` and `POST /v1/webhooks/partner` are for the partners only.
 - `POST /v1/hello` is the Milestone 1 sample.
 
 ## 5. The progress object
 
-Returned by `GET /v1/card-requests/{id}` and `GET /v1/reissues/{id}`. This is real output:
+Returned by `GET /v1/card-requests/{id}`, `/v1/cases/{id}` and `/v1/renewals/{id}` (and `/v1/reissues/{id}` for virtual cards).
+
+**Physical journeys add:**
+
+| Field | Meaning |
+|---|---|
+| `requestStatus` | `RECEIVED`, `IN_CHECKS`, `PENDING_CUSTOMER`, `IN_REVIEW`, `APPROVED`, then `COMPLETED`, `REJECTED`, `EXPIRED` or `CANCELLED`. `status` stays the card's. |
+| `journey` | `ISSUE`, `REPLACE`, `REISSUE`, `RENEW`, `RECOVERY` or `RENEWAL_SWEEP` |
+| `facts` | Small, safe values: `customerRef`, `fundingType`, `requestedLimitMinor`, `approvedLimitMinor`, `offeredLimitMinor`, `feeMinor`, `trackingRef`, `oldCardId`, `newCardId`, `nextRequestId`, `rejectionReason`, `otpAttemptsLeft`, ... |
+| `steps[].specId`, `stage`, `parentSpecId` | The specification step, its stage (`REQUEST`, `CHECKS`, `CREATION`, `PRODUCTION`, `DELIVERY`, `ACTIVATION`, `CHANGE`, `CASE`, `SWEEP`, `UNDO`), and the journey step it belongs to |
+| `steps[].attempt`, `waitingOn`, `note` | Attempt number; `CUSTOMER`, `OPERATOR`, `BUREAU`, `COURIER` or `SYSTEM`; a short code |
+| `steps[].state` | Also `SKIPPED`: not needed for this request |
+| `pendingReview.actor`, `allowedActions`, `recommendation`, `rejectReasons`, `deadlineMillis` | Who decides, what they may do, what the check found, accepted reasons, and when the wait ends |
+
+A virtual card's progress, real output:
 
 ```json
 {
@@ -232,7 +311,7 @@ If the worker is down but the request had already finished, the API still answer
 | `REJECTED` | Refused | yes |
 | `CANCELLED` | Cancelled | yes |
 
-`BLOCKED`, `PERSONALIZED`, `IN_PRODUCTION`, `SHIPPED` and `DELIVERED` exist in the enum but aren't used by virtual cards. A blocked old card shows as `BLOCKED` only at the processor (mock admin), not in progress.
+Physical cards also use `PERSONALIZED`, `IN_PRODUCTION`, `PRODUCTION_FAILED`, `PRODUCED`, `SHIPPED` (dispatched), `RETURNED`, `DELIVERED`, `TEMP_LOCKED`, `BLOCKED` (hotlisted, never unblocked), `REPLACED`, `EXPIRED` and `CLOSED`.
 
 **Step `name`:**
 
@@ -277,22 +356,22 @@ A failed `sendNotification` doesn't affect the card, which stays `ACTIVE`.
 
 | Screen | Uses |
 |---|---|
-| Tenant selector | `X-Tenant-Id` (`bank-a`, `bank-b`) |
-| New card form | `POST /v1/card-requests` |
-| Request detail with step timeline | `GET /v1/card-requests/{id}`, polled |
-| Review panel on the detail page | `pendingReview`, `POST .../approvals` |
-| Cancel button, until `ACTIVE` | `POST .../cancel` |
-| Reissue form on an active card | `POST /v1/cards/{cardId}/reissue`, `GET /v1/reissues/{id}` |
-| Reconciliation page | `POST /v1/reconciliations`, `GET /v1/reconciliations/{id}`, schedule trigger |
-| Demo controls (development only) | Mock admin: `PUT /mock-admin/failures/{tenant}/{mock}/{operation}`, `PUT /mock-admin/callbacks/{tenant}`, `GET /mock-admin/cards/{tenant}`, `POST /mock-admin/reset`. Bodies are in the [README](../README.md#inject-failures) |
+| Apply wizard | `POST /v1/card-requests` |
+| Request and case page | `GET /v1/card-requests/{id}` or `/v1/cases/{id}`, polled; approvals, OTP and cancel |
+| Card page | `GET /v1/cards/{id}`; problems, replacement, reissue |
+| My cards | `GET /v1/cards?customerRef=` |
+| Operator queue | `GET /v1/card-requests?open=true` |
+| Renewals | `/v1/renewals/*`, `GET /v1/card-requests?journey=RENEW` |
+| Reconciliation | `/v1/reconciliations/*` |
+| Demo controls (development only) | `GET /mock-admin/events/{tenant}/{requestId}/next`, `POST /mock-admin/events/{tenant}/{requestId}` `{"type"}`, `GET /mock-admin/production/{tenant}`, `GET` and `PUT /mock-admin/partners/{tenant}` `{"autoEvents","delayMs"}`, `POST /mock-admin/cards/{tenant}/{cardId}/atm-capture`, `/first-use` and `/expire-soon`, `GET /mock-admin/otp`, plus failures, counters and reset |
 
 ## 7. Backend gaps that affect the frontend
 
 | Gap | Workaround now | Planned |
 |---|---|---|
 | No CORS | Dev server proxy | Configure when the UI's host is known |
-| No list or search endpoints, no operator queue | Remember keys on the client. Find parked requests in the Temporal Web UI with `CardStatus = "UNDER_REVIEW"` | Milestone 7 |
-| No authentication or roles | Tenant header only | Before production |
+| The list endpoint has no paging | It returns the newest 200 | Milestone 7 |
+| No authentication or roles | Tenant header, and `role` and `reviewer` as sent by the client | Before production |
 | Polling only | Poll every second | Not planned |
 | No OpenAPI spec | This document | Milestone 7 |
 | Nightly run results not readable through the API | Temporal Web UI | Not planned yet |

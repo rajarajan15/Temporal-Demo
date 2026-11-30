@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Runs the Milestone 2 and 3 scenarios against real Temporal, mock, worker and API processes.
+  Runs the Milestone 2, 3 and 4 scenarios (virtual, then physical) against real Temporal, mock, worker and API processes.
 
 .DESCRIPTION
   Starts its own copy of every service on separate ports with a fresh database, runs each
@@ -234,6 +234,19 @@ $env:MOCK_BASE_URL = $mock
 $env:MOCK_CALLBACK_URL = "$api/v1/webhooks/processor"
 $env:API_PORT = "$ApiPort"
 $env:CONFIRMATION_TIMEOUT_SECONDS = "$confirmationTimeoutSeconds"
+$env:MOCK_PARTNER_CALLBACK_URL = "$api/v1/webhooks/partner"
+# Virtual issuance is off by default; these scenarios keep it on so the virtual ones still guard the engine (K12).
+$env:VIRTUAL_CARDS_ENABLED = 'true'
+# Physical waits, shortened further for the scenarios.
+$env:ACTIVATION_WINDOW_SECONDS = '25'
+$env:REMINDER_SECONDS = '10'
+$env:OTP_CONSENT_WINDOW_SECONDS = '10'
+$env:CONTROLS_WINDOW_SECONDS = '4'
+$env:FIRST_USE_WAIT_SECONDS = '3'
+$env:HOLDING_PERIOD_SECONDS = '3'
+$env:CUSTOMER_RESPONSE_SECONDS = '60'
+$env:PARTNER_WAIT_SECONDS = '120'
+$env:PRINT_CHUNK_PAUSE_MS = '300'
 
 $exitCode = 1
 try {
@@ -243,7 +256,8 @@ try {
         '--db-filename', "$logs\temporal.db",
         '--search-attribute', 'TenantId=Keyword', '--search-attribute', 'CardId=Keyword',
         '--search-attribute', 'CardType=Keyword', '--search-attribute', 'CardStatus=Keyword',
-        '--search-attribute', 'RequestId=Keyword')
+        '--search-attribute', 'RequestId=Keyword', '--search-attribute', 'Journey=Keyword',
+        '--search-attribute', 'PendingActor=Keyword', '--search-attribute', 'CustomerRef=Keyword')
     Start-Service 'temporal' $temporal $temporalArgs | Out-Null
     if (-not (Wait-Port $TemporalPort 60)) { throw 'Temporal did not start.' }
     Start-Service 'mock' $java @('-jar', $jars.mock) | Out-Null
@@ -392,6 +406,8 @@ try {
         $b = Wait-Card 'tc14' 'bank-b'
         $bSeconds = [int]((Get-Date) - $startB).TotalSeconds
         $parked = Wait-Parked 'tc13'
+        # tc16 shares this failure window. Clearing it before tc16 parks would let its next retry succeed.
+        Wait-Parked 'tc16' | Out-Null
         Set-Failure 'bank-a' 'processor/createCard' @{ mode = 'OFFLINE'; times = 0 }
         $review = Send-Review 'tc13' 'RETRY'
         $a = Wait-Card 'tc13'
@@ -604,6 +620,8 @@ try {
         Result ($up -and $p.status -eq 'ACTIVE' -and $signals -eq 1 -and $attempts -ge 2) `
             "apiBack=$up final=$($p.status) deliveryAttempts=$attempts signals=$signals"
     }
+
+    . "$PSScriptRoot\scenarios-physical.ps1"
 
     $failed = @($results | Where-Object Result -eq 'FAIL').Count
     $exitCode = if ($failed -eq 0) { 0 } else { 1 }
