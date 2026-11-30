@@ -97,7 +97,7 @@ Words in references steer the test partners: `review` or `reject` (KYC), `match`
 
 | Call | Purpose |
 |---|---|
-| `GET /v1/cards/{cardId}` | Current state: `status`, `pinState`, `controls`, `expiresAtMillis`, `used`, `replaces`, `replacedBy`, `originRequestId` and references. No card number. Temporary (A17). |
+| `GET /v1/cards/{cardId}` | Current state: `status`, `pinState`, `controls`, `expiresAtMillis`, `used`, `replaces`, `replacedBy`, `originRequestId`, `last4` (text, so leading zeros stay) and references. Never the full card number or a CVV (A25). Temporary (A17). |
 | `GET /v1/cards?customerRef=` | `{"cards": [...]}` |
 | `POST /v1/cards/{cardId}/problems` | Opens a case. The key is the case ID. Body: `{"reason", "channel", "decisionMode", "demoPaceSeconds"}`. Reasons: `MISPLACED`, `LOST`, `STOLEN`, `FRAUD`, `FORGOT_PIN`, `PIN_ATTEMPTS_EXCEEDED`, `DAMAGED`, `NOT_RECEIVED`, `CLOSE_REQUESTED` |
 | `POST /v1/cards/{cardId}/replacement` | Body: `{"reason": "DAMAGED" or "FAULTY", "stillHeld", "addressRef", "addressChanged", "deliveryMethod", "consentGiven": true, "consentVersion", "raisedBy", "decisionMode", "demoPaceSeconds"}` |

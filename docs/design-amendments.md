@@ -46,6 +46,7 @@ Where this file and the reference document disagree, this file wins.
 | A22 | Separation of duties needs an identity, and there is no login. | Staff-assisted requests carry `raisedBy`, and the validator refuses that name's approval. An honour system until authentication exists. |
 | A23 | Bank-started renewals and ATM cases can't be found by a browser that didn't create them. | `GET /v1/card-requests` lists them from visibility, with the search attributes `Journey`, `PendingActor` and `CustomerRef`. Pulled forward from M7. Never used to route callbacks. |
 | A24 | Virtual cards must be refused, but their scenarios guard the shared engine. | `issuance.card-types.virtual-enabled`, false by default. The scenario runner sets it to true. |
+| A25 | The project rule keeps the card number out of API replies, but a card has to be recognisable. | The processor returns the last four digits (`last4`) with a card's state, as card receipts do. The number, its range and any CVV never leave it. `last4` is read by the API only: it is not in `CardInfo`, so it never reaches workflow history. Numbers come from a range per product and are unique (step 20). The name on the card design is made up in the UI from the customer reference. |
 
 ## Temporary behaviour until a later milestone
 

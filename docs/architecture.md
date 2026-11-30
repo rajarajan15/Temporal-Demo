@@ -490,7 +490,7 @@ Every Java package is `com.occlet.issuance.<module>`. Paths below are relative t
 | [docs/CHANGES_MILESTONE_4.md](CHANGES_MILESTONE_4.md) | What Milestone 4 changed |
 | [docs/PHYSICAL_CARD_SPEC.md](PHYSICAL_CARD_SPEC.md), [PHYSICAL_CARD_PLAN.md](PHYSICAL_CARD_PLAN.md) | Business rules, and where each step lives |
 | [docs/frontend-context.md](frontend-context.md) | The API for a frontend |
-| [docs/design-amendments.md](design-amendments.md) | Corrections A1 to A24 to the original design, temporary behaviours, and platform versions |
+| [docs/design-amendments.md](design-amendments.md) | Corrections A1 to A25 to the original design, temporary behaviours, and platform versions |
 | `docs/architecture.md` | This document |
 
 ### 9.2 `contracts`: shared records and names
@@ -757,6 +757,7 @@ The mocks listen on `127.0.0.1` only, because their admin API has no authenticat
 | [PartnerMockController](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerMockController.java) | Core banking, screening, credit, bureau, courier, OTP and physical card endpoints |
 | [PartnerStore](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerStore.java) | Their state, and which partner event can happen next |
 | [PartnerEvents](../mock-services/src/main/java/com/occlet/issuance/mock/PartnerEvents.java) | Sends partner events, from a button or automatically |
+| [CardNumbers](../mock-services/src/main/java/com/occlet/issuance/mock/CardNumbers.java) | Fake card numbers: a range per product, unique, valid check digit. Only `last4` leaves `ProcessorStore` (A25). |
 | [application.yml](../mock-services/src/main/resources/application.yml) | Loopback address, port 8091, drop-response delay, callback URL, secret and default delay |
 
 Failure rule paths use the mock name and an operation. The physical ones are listed on the Simulator page (`MOCKS` in `DemoPage.tsx`). The virtual ones are `kyc`, `processor` and `notification`, with `check`, `createCard`, `listCards`, `cancelCard`, `setLimits`, `resetLimits`, `activateCard`, `deactivateCard`, `blockCard`, `linkReplacement`, `send`.
@@ -875,14 +876,14 @@ Names are part of the contract with running workflows. Renaming a workflow, sign
 | Workflow unit tests (time-skipping test server) | `workflows/src/test`: `VirtualCardWorkflowTest` (21), `ReissueWorkflowTest` (4), `PhysicalCardWorkflowTest` (25), `CardRecoveryWorkflowTest` (11), `CardChangeWorkflowsTest` (11) | 72 |
 | Activity and heartbeat tests | `activities/src/test`: `CardActivitiesImplTest` (6), `ReconciliationActivitiesImplTest` (6, using `TestActivityEnvironment`), `PhysicalCardActivitiesImplTest` (5) | 17 |
 | HTTP adapter tests against a local HTTP server | `adapters-http/src/test`: `JsonHttpClientTest` | 5 |
-| Mock tests | `mock-services/src/test`: `MockGateTest` (8), `ProcessorStoreTest` (10) | 18 |
+| Mock tests | `mock-services/src/test`: `MockGateTest` (8), `ProcessorStoreTest` (10), `CardNumbersTest` (4) | 22 |
 | API input rules | `api-app/src/test`: `CardRequestRulesTest` | 5 |
 | Architecture, card-number scan, replay, registration and message guards | `architecture-tests/src/test` | 35 |
 | Live scenarios against real services | `infra/scripts/run-scenarios.cmd` | 46 checks (32 virtual, 14 physical) |
 | Postman collection | `postman/card-issuance.postman_collection.json` | 108 requests (virtual; needs `VIRTUAL_CARDS_ENABLED=true`) |
 | UI unit and browser tests | `Temporal-UI`: `npm test`, `npm run test:e2e` | 37 and 26 |
 
-`build.cmd` runs the 152 unit tests. The scenario runner and Postman need the built jars and real services.
+`build.cmd` runs the 156 unit tests. The scenario runner and Postman need the built jars and real services.
 
 ## 13. Future implementation
 
