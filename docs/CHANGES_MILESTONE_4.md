@@ -1,6 +1,6 @@
 # What changed in Milestone 4
 
-Physical debit and credit cards, from application to renewal, driven from the UI. Virtual cards are switched off but kept. The reasons behind the design are amendments A13 to A24 in [design-amendments.md](design-amendments.md).
+Physical debit and credit cards, from application to renewal, driven from the UI. Virtual cards are switched off but kept. The reasons behind the design are amendments A13 to A25 in [design-amendments.md](design-amendments.md).
 
 ## For people using the application
 
@@ -13,6 +13,7 @@ Physical debit and credit cards, from application to renewal, driven from the UI
 | Reissue | Recovery cases, replacement, reissue, renewal and closing a card |
 | Requests remembered in one browser | An operator queue that also shows what the bank started |
 | A list of 7 steps | All steps of the specification with rules, stages and who is awaited |
+| Cards listed by ID | Each card drawn with its masked number, name, expiry and status, on Home, the card page and the request page |
 | Simulator page | Demo controls on the request and card pages as well |
 
 How to use it: [USER_GUIDE.md](USER_GUIDE.md). How it runs: [APPLICATION_FLOW.md](APPLICATION_FLOW.md).
@@ -30,7 +31,7 @@ How to use it: [USER_GUIDE.md](USER_GUIDE.md). How it runs: [APPLICATION_FLOW.md
 | Mocks | Partner endpoints, card state machine, partner events, demo endpoints |
 | Temporal | Search attributes `Journey`, `PendingActor`, `CustomerRef`; schedules `renewal-check-{tenant}`, created paused; a data converter shared by the API and worker |
 | Scripts | `register-search-attributes.cmd`, `scenarios-physical.ps1` |
-| Tests | 152 unit tests (was 69), 46 live scenarios (was 32), 37 UI unit tests (was 31), 26 browser tests |
+| Tests | 156 unit tests (was 69), 46 live scenarios (was 32), 42 UI unit tests (was 31), 27 browser tests |
 
 **Changed behaviour to know about**
 
@@ -44,6 +45,7 @@ How to use it: [USER_GUIDE.md](USER_GUIDE.md). How it runs: [APPLICATION_FLOW.md
 | Orphan test card | Is now `PHYSICAL_DEBIT_STANDARD` |
 | Mock event IDs | Letters only. About 2% of UUIDs looked like card numbers to the API and were refused. |
 | Card-number scanner | Ignores millisecond times and UUIDs, which match by chance |
+| Card numbers | One fake range per product, never the same number twice. `GET /v1/cards` replies now have `last4` (A25). |
 | UI routes | `/new` redirects to `/apply`. `/reissues/:id` is gone. Added `/apply`, `/cases/:id`, `/cards/:cardId`, `/ops`, `/ops/production` and `/ops/renewals`. |
 | UI memory | Starts fresh (`card-console.tracked.v2`), so old virtual requests aren't listed |
 

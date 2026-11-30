@@ -106,7 +106,9 @@ Home and **My requests** show what is waiting for you.
 
 ### Use and manage a card
 
-Open a card from Home, or from a finished request. The card page shows its current state, PIN, where it works, expiry, and the card it replaces or was replaced by.
+Open a card from Home, or from a finished request. The card is drawn as it would look: bank, product, the last 4 digits, name, expiry and its status. **Show back** turns it over. Beside it are its PIN state, where it works, and the new card if it was replaced. It also appears on a request's page once its number exists. On Home, cards that have ended are under **Past cards**.
+
+The full number and CVV are never shown, because they never leave the card processor. The name is made up from the customer reference, because the platform holds no real names.
 
 **Report a problem:**
 

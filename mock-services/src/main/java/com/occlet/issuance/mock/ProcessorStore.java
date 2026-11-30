@@ -12,7 +12,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
 /**
- * Mock processor records. The fake PAN stays inside this class and is never returned.
+ * Mock processor records. The fake PAN stays inside this class: only its last four digits are returned,
+ * for showing the card (amendment A25).
  *
  * <p>For physical cards the processor is, for now, the owner of current card state (amendment A17).
  * It refuses invalid transitions with INVALID_CARD_STATE, for example unlocking a hotlisted card or
@@ -43,20 +44,29 @@ public class ProcessorStore {
             Map.entry("CLOSED", Set.of()));
 
     private final SecureRandom random = new SecureRandom();
+    private final CardNumbers numbers;
     // Sorted by card ID, so reconciliation can page through in a stable order.
     private final Map<String, Card> cards = new TreeMap<>();
     private final Map<String, String> cardIdByCreationKey = new HashMap<>();
     private final Set<String> cancelledCreationKeys = new HashSet<>();
+
+    public ProcessorStore() {
+        this(new CardNumbers(new SecureRandom()));
+    }
+
+    ProcessorStore(CardNumbers numbers) {
+        this.numbers = numbers;
+    }
 
     public record Created(String cardId, String token) {}
 
     public record CardView(String cardId, String status, long limitMinor, String productCode, String replacedBy,
             String fundingType, String customerRef, String originRequestId, String replaces, Long expiresAtMillis, String pinState) {}
 
-    /** What the platform may read about a physical card. No card number. */
+    /** What the platform may read about a physical card. Of the card number, only the last four digits. */
     public record PhysicalView(String cardId, String status, String fundingType, String productCode, String customerRef,
             String accountRef, String originRequestId, Long expiresAtMillis, String pinState, String replacedBy,
-            String replaces, boolean used, String controls, int sequence) {}
+            String replaces, boolean used, String controls, int sequence, String last4) {}
 
     public record CardSummary(String cardId, String status) {}
 
@@ -70,7 +80,6 @@ public class ProcessorStore {
         final String cardId;
         final String tenant;
         final String productCode;
-        @SuppressWarnings("unused")
         final String fakePan;
         String status = "INACTIVE";
         long limitMinor;
@@ -409,7 +418,7 @@ public class ProcessorStore {
     private PhysicalView view(Card card) {
         return new PhysicalView(card.cardId, card.status, card.fundingType, card.productCode, card.customerRef, card.accountRef,
                 card.originRequestId, card.expiresAtMillis, card.pinState, card.replacedBy, card.replaces, card.used,
-                card.controls, card.sequence);
+                card.controls, card.sequence, card.fakePan.substring(card.fakePan.length() - 4));
     }
 
     private Card physical(String tenant, String cardId) {
@@ -423,7 +432,7 @@ public class ProcessorStore {
     private Created newCard(String tenant, String productCode, String pan) {
         String cardId = "card_" + letters(20);
         String token = "tok_" + letters(24);
-        cards.put(cardId, new Card(cardId, tenant, productCode, pan == null ? fakePan() : pan));
+        cards.put(cardId, new Card(cardId, tenant, productCode, pan == null ? numbers.reserve(productCode) : pan));
         return new Created(cardId, token);
     }
 
@@ -441,18 +450,5 @@ public class ProcessorStore {
             value.append(LETTERS.charAt(random.nextInt(LETTERS.length())));
         }
         return value.toString();
-    }
-
-    private String fakePan() {
-        StringBuilder pan = new StringBuilder("999999");
-        for (int i = 0; i < 9; i++) {
-            pan.append(random.nextInt(10));
-        }
-        int sum = 0;
-        for (int i = 0; i < pan.length(); i++) {
-            int digit = pan.charAt(pan.length() - 1 - i) - '0';
-            sum += i % 2 == 0 ? (digit * 2 > 9 ? digit * 2 - 9 : digit * 2) : digit;
-        }
-        return pan.append((10 - sum % 10) % 10).toString();
     }
 }

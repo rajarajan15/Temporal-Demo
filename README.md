@@ -91,7 +91,7 @@ To use `java`, `mvn` and `temporal` directly in a PowerShell window, run `. .\in
 infra\scripts\build.cmd
 ```
 
-This compiles every module and runs the 152 unit tests. It takes 1 to 2 minutes, and ends with `BUILD SUCCESS`.
+This compiles every module and runs the 156 unit tests. It takes 1 to 2 minutes, and ends with `BUILD SUCCESS`.
 
 ## Run
 
